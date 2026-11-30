@@ -4,10 +4,10 @@ written on the host of the session shown; anything else sends Ctrl+V on. The hos
 pasted into it. Never the live sockets."""
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
-import sys
 import time
 import uuid
 import zlib
@@ -22,18 +22,12 @@ pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 
 MAX = 20 * 1024 * 1024
 
-# A pane whose process is named `claude` reads every byte the host tmux writes into it (bracketed pastes included)
-# into a log file, unbuffered. It first tells tmux it is in bracketed-paste mode, exactly as Claude Code would.
-LOGGER = """\
-import os, sys, tty
-log = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-sys.stdout.write('\x1b[?2004h')
-sys.stdout.flush()
-tty.setraw(sys.stdin.fileno())
-while True:
-    b = os.read(0, 1)
-    os.write(log, b)
-"""
+# A pane whose program is named `claude` (or a version, as the native install shows on macOS, or something else) reads
+# every byte the host tmux writes into it (bracketed pastes included) into a log file. It is a copy of `cat` under that
+# name, in raw mode, after telling tmux it is in bracketed-paste mode, exactly as Claude Code would. Not Python: on
+# macOS the framework build re-executes itself and always shows as `Python`.
+PANE = "printf '\\033[?2004h'; stty raw -echo -iexten; exec {prog} >> {log}"
+
 
 FAKE_XCLIP = """#!/bin/sh
 echo "$*" >> "{log}"
@@ -110,7 +104,6 @@ def paste_backend(tmp_path):
     bin_ = tmp_path / "bin"
     bin_.mkdir()
     bindir = str(bin_)
-    (bin_ / "claude").symlink_to(shutil.which("python3"))
 
     png = tmp_path / "p.png"
     jpg = tmp_path / "p.jpg"
@@ -157,19 +150,22 @@ def paste_backend(tmp_path):
         (bin_ / "ssh").chmod(0o755)
 
         logf = tmp_path / f"pane-{tag}.log"
-        logger = tmp_path / f"logger-{tag}.py"
-        logger.write_text(LOGGER % str(logf))
-
-        hostcmd = f"{bindir}/claude {logger}" if claude else f"{sys.executable} {logger}"
+        name = claude if isinstance(claude, str) else ("claude" if claude else "notclaude")
+        prog = tmp_path / "progs" / name
+        prog.parent.mkdir(exist_ok=True)
+        if not prog.exists():
+            shutil.copy(shutil.which("cat"), prog)
+        hostcmd = PANE.format(prog=shlex.quote(str(prog)), log=shlex.quote(str(logf)))
         _tmux(host, "new-session", "-d", "-s", "s1", "-x", "120", "-y", "40", hostcmd, check=True)
         spawned.append(host)
 
         def cur_cmd():
             return _tmux(host, "display", "-p", "-t", "s1:0.0", "#{pane_current_command}").stdout.strip()
 
-        _poll(cur_cmd, "claude" if claude else os.path.basename(sys.executable)[:15], what="pane command")
+        _poll(cur_cmd, name, what="pane command")
 
-        uicmd = f"env -u TMUX tmux -L {host} attach -t s1" if nested else f"{sys.executable} {logger}"
+        uicmd = (f"env -u TMUX tmux -L {host} attach -t s1" if nested
+                 else PANE.format(prog=shlex.quote(str(prog)), log=shlex.quote(str(logf))))
         _tmux(ui, "new-session", "-d", "-s", "ui", "-x", "100", "-y", "30", uicmd, check=True)
         spawned.append(ui)
 
@@ -277,6 +273,15 @@ def test_non_agent_role_passes_ctrl_v(paste_backend):
     assert ctx["xlog"].read_text().strip() == ""
     assert ctx["wllog"].read_text().strip() == ""
     assert not _new_paste_files(ctx)
+
+
+def test_native_install_named_by_its_version_gets_the_image(paste_backend):
+    make, run = paste_backend
+    ctx = make(claude="2.1.332")
+    run(ctx)
+    f = _pasted_path(ctx)
+    assert f.read_bytes() == ctx["png_bytes"]
+    _poll(lambda: ctx["logf"].read_bytes(), b"\x1b[200~" + str(f).encode() + b"\x1b[201~", what="the pane's bytes")
 
 
 def test_pane_that_is_not_claude_passes_ctrl_v(paste_backend):

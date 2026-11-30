@@ -91,7 +91,11 @@ read -r pane cmd dir <<EOF
 $info
 EOF
 [ -n "$pane" ] || say "${host:-this machine} does not answer"
-[ "$cmd" = claude ] || pass
+case "$cmd" in
+  claude) ;;
+  [0-9]*.[0-9]*.[0-9]*) ;;   # Claude Code's native install: macOS names the program after the binary, its version
+  *) pass ;;
+esac
 if [ -n "$notool" ]; then
   t send-keys -t "$P" C-v
   say "to paste images, install wl-clipboard (Wayland) or xclip (X11) on this machine"
