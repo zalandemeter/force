@@ -90,6 +90,7 @@ KEYS = (  # groups of (key, what); a blank line between groups
      ("click", "a sidebar row, a header chip, the host chip")),
     (("drag", "selects; right click copies"),
      ("Alt+Enter", "a new line (also Ctrl+J)"),
+     ("Ctrl+V", "pastes a copied image into Claude Code, on any host"),
      ("Ctrl+Space q", "quit; sessions keep running (also × in the top bar)")),
     (("mode badge", "A auto · E edits · P plan · M manual · B bypass"),),
 )

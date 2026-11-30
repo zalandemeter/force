@@ -20,7 +20,7 @@ SHARE = Path(__file__).resolve().parent.parent / "share"
 from .cards import POPUP_STYLE
 FORCE = "$FORCE_BIN"          # set by tmux.conf / tmux-ui.conf (the live launcher unless an instance, SPEC §2.1)
 APP = "#{@force_app}/share"
-HELP_W, HELP_H = 72, 20          # the key help card (share/help.ansi fits inside, tests/test_keys.py checks)
+HELP_W, HELP_H = 72, 21          # the key help card (share/help.ansi fits inside, tests/test_keys.py checks)
 DIALOGS = {"jump": (64, 21), "new": (64, 20), "archived": (72, 23)}    # popup sizes (cli.overlay_close reopens them)
 CHUCK_W, CHUCK_H = 72, 17        # Chuck's card (force support --ui, SPEC §50)
 UPDATE_W, UPDATE_H = 72, 24       # the update card (force update --ui, SPEC §3)
