@@ -32,6 +32,9 @@
   installed there if missing. The header shows other hosts' sessions that need you; `h` in the menu switches.
 - A host shown as "version" runs another Force version: `force host upgrade NAME`.
 - Remote hosts need the split layout (`force ui split`).
+- **Pasting an image** into Claude Code: copy it, then Ctrl+V in the session, on this machine or a remote. Force
+  copies the image to the session's host and pastes its path, which Claude Code attaches (`[Image #1]`). It needs
+  `wl-paste` (Wayland) or `xclip` (X11) on the machine you sit at; split layout only.
 
 ## Notifications
 

@@ -10,6 +10,7 @@
 
   [38;2;217;119;87mdrag            [0m[38;2;198;198;198mselects; right click copies[0m
   [38;2;217;119;87mAlt+Enter       [0m[38;2;198;198;198ma new line (also Ctrl+J)[0m
+  [38;2;217;119;87mCtrl+V          [0m[38;2;198;198;198mpastes a copied image into Claude Code, on any host[0m
   [38;2;217;119;87mCtrl+Space q    [0m[38;2;198;198;198mquit; sessions keep running (also × in the top bar)[0m
 
   [38;2;217;119;87mmode badge      [0m[38;2;198;198;198mA auto · E edits · P plan · M manual · B bypass[0m
