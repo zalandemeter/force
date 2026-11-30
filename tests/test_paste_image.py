@@ -167,7 +167,7 @@ def paste_backend(tmp_path):
         def cur_cmd():
             return _tmux(host, "display", "-p", "-t", "s1:0.0", "#{pane_current_command}").stdout.strip()
 
-        _poll(cur_cmd, "claude" if claude else "python3", what="pane command")
+        _poll(cur_cmd, "claude" if claude else os.path.basename(sys.executable)[:15], what="pane command")
 
         uicmd = f"env -u TMUX tmux -L {host} attach -t s1" if nested else f"{sys.executable} {logger}"
         _tmux(ui, "new-session", "-d", "-s", "ui", "-x", "100", "-y", "30", uicmd, check=True)
