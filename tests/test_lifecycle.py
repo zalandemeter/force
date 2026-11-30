@@ -257,166 +257,78 @@ def test_apply_rename(env):
     assert entry(env.paths, "newname").pending_name is None
 
 
-def test_sidebar_toggle_off_on(env):
-    cockpit = env.make_cockpit()
-    with locked(env.paths.home) as reg:
-        e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
-    # sidebar should exist by default
-    assert any(p.session == "portal" and p.role == "sidebar" for p in cockpit.tmux.panes())
-    assert cockpit.sidebar_toggle() is False
-    assert cockpit.tmux.get_option("@force_sidebar") == "off"
-    assert not any(p.session == "portal" and p.role == "sidebar" for p in cockpit.tmux.panes())
-    assert cockpit.sidebar_toggle() is True
-    assert any(p.session == "portal" and p.role == "sidebar" for p in cockpit.tmux.panes())
-
-
-def test_concurrent_ensure_sidebar_adds_exactly_one(env):
-    """The CLI toggle and the daemon both call ensure_sidebar; racing must not create two sidebars."""
-    import threading
-    cockpit = env.make_cockpit()
-    with locked(env.paths.home) as reg:
-        e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
-    assert cockpit.sidebar_toggle() is False                     # off: no sidebar
-    cockpit.tmux.set_option("@force_sidebar", "on")
-    others = [env.make_cockpit() for _ in range(4)]             # independent callers, like CLI + daemon
-    threads = [threading.Thread(target=c.ensure_sidebar, args=("portal",)) for c in others]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    sidebars = [p for p in cockpit.tmux.panes() if p.session == "portal" and p.role == "sidebar"]
-    assert len(sidebars) == 1
-
-
-def test_dedupe_sidebars_keeps_one_per_session(env):
-    cockpit = env.make_cockpit()
-    with locked(env.paths.home) as reg:
-        e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
-    claude = cockpit.agent_pane("portal")
-    cockpit.tmux.run("split-window", "-h", "-b", "-l", "10", "-t", claude.pane_id, "sleep 100",
-                 ";", "set-option", "-p", "@force_role", "sidebar")
-    assert len([p for p in cockpit.tmux.panes() if p.role == "sidebar"]) == 2
-    assert cockpit.dedupe_sidebars() == 1
-    assert len([p for p in cockpit.tmux.panes() if p.role == "sidebar"]) == 1
-    assert cockpit.agent_pane("portal") is not None
-
-
-def _geom(cockpit, name):
-    """role -> (left, top, width, height) of the panes in the session's first window."""
-    out = cockpit.tmux.run("list-panes", "-t", f"={name}:0", "-F",
-                       "#{@force_role} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{window_height}")
+def _geom(tmux, name):
+    """In a ui session: role -> (left, top, width, height, window height) of the panes in window 0."""
+    out = tmux.run("list-panes", "-t", f"={name}:0", "-F",
+                  "#{@force_role} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{window_height}")
+    out = [l for l in out.splitlines() if l.strip()]
+    if not out:
+        return {}
     g = {}
-    for line in out.splitlines():
+    for line in out:
         role, l, t, w, h, wh = line.split()
         g[role] = (int(l), int(t), int(w), int(h), int(wh))
     return g
 
 
-def test_layout_full_height_sidebar_header_above_agent(env):
-    cockpit = env.make_cockpit()
-    with locked(env.paths.home) as reg:
-        e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
-    g = _geom(cockpit, "portal")
-    assert set(g) == {"sidebar", "header", "agent"}
-    sl, st, sw, sh, wh = g["sidebar"]
-    assert (sl, st, sh) == (0, 0, wh)                 # sidebar: left edge, top row, full height
-    hl, ht, hw, hh, _ = g["header"]
-    cl, ctop, cw, ch, _ = g["agent"]
-    assert hh == 2 and ht == 0 and hl > sw - 1        # header: top, 2 rows, right of the sidebar
-    assert cl == hl and ctop == hh + 1                # agent: under the header (1 border row)
-
-
 def test_sidebar_toggle_script_hides_and_shows_without_restarts(env):
+    """The `≡ sidebar` button (share/sidebar-toggle.sh) runs on the ui server (SPEC §39): hide parks each
+    ui session's sidebar in its own force-stash window (header + main span full width), show brings it back as
+    a full-height left column; no pane process is restarted."""
     import subprocess
     from pathlib import Path
+    from force import cli
     cockpit = env.make_cockpit()
     with locked(env.paths.home) as reg:
         e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
+    name = cli.build_ui_session(cockpit, "portal", "ui-sb", 120, 30)
+    ui = cockpit.ui_tmux
+    assert wait_for(lambda: ui.server_running() and any(
+        p.session == name and p.role == "sidebar" for p in ui.panes()))
     script = Path(__file__).resolve().parent.parent / "share" / "sidebar-toggle.sh"
-    sock = cockpit.tmux.run("display", "-p", "#{socket_path}")
-    pids = sorted(p.pid for p in cockpit.tmux.panes())
+    sock = ui.run("display", "-p", "#{socket_path}")
+    pids = sorted(p.pid for p in ui.panes())
     subprocess.run([str(script), sock, ""], check=True)          # hide
-    cockpit.tmux.invalidate()
-    g = _geom(cockpit, "portal")
+    ui.invalidate()
+    g = _geom(ui, name)
     assert "sidebar" not in g                                    # parked in force-stash
-    assert g["agent"][0] == 0 and g["header"][0] == 0           # header + agent span full width
-    assert cockpit.tmux.get_option("@force_sidebar_hidden") == "1"
+    assert g["agent"][0] == 0 and g["header"][0] == 0     # header + agent span full width
+    assert ui.get_option("@force_sidebar_hidden") == "1"
     subprocess.run([str(script), sock, ""], check=True)          # show
-    cockpit.tmux.invalidate()
-    g = _geom(cockpit, "portal")
+    ui.invalidate()
+    g = _geom(ui, name)
     assert g["sidebar"][0] == 0 and g["sidebar"][3] == g["sidebar"][4]   # back, full height
     assert g["sidebar"][2] == 29
-    assert sorted(p.pid for p in cockpit.tmux.panes()) == pids       # nothing restarted
+    assert sorted(p.pid for p in ui.panes()) == pids       # nothing restarted
 
 
-def test_new_session_while_hidden_parks_its_sidebar(env):
-    cockpit = env.make_cockpit()
-    cockpit.tmux.start_server()
-    cockpit.tmux.set_option("@force_sidebar_hidden", "1")
-    with locked(env.paths.home) as reg:
-        e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
-    g = _geom(cockpit, "portal")
-    assert "sidebar" not in g and "header" in g
-    assert any(p.session == "portal" and p.role == "sidebar" for p in cockpit.tmux.panes())
-
-
-def test_ensure_never_creates_on_a_failed_listing(env, monkeypatch):
-    """Regression: a failed `list-panes` used to look like 'no sidebar' and created duplicates."""
-    from force.tmux import TmuxError
-    cockpit = env.make_cockpit()
-    with locked(env.paths.home) as reg:
-        e = reg.add("portal", _uuid(), "/tmp")
-    cockpit.create(e)
-    assert wait_for(lambda: cockpit.agent_pane("portal") is not None)
-    before = len(cockpit.tmux.panes())
-    monkeypatch.setattr(cockpit.tmux, "panes", lambda strict=False: (_ for _ in ()).throw(TmuxError("boom"))
-                        if strict else [])
-    with pytest.raises(TmuxError):
-        cockpit.ensure_sidebar("portal")
-    with pytest.raises(TmuxError):
-        cockpit.ensure_header("portal")
-    monkeypatch.undo()
-    assert len(cockpit.tmux.panes()) == before
-
-
-def test_rapid_concurrent_toggles_keep_each_sidebar_in_its_own_session(env):
-    """Regression: overlapping toggles raced, and break-pane without a target moved every sidebar into
-    one session's stash window."""
+def test_rapid_concurrent_toggles_keep_each_sidebar_in_its_own_ui_session(env):
+    """Regression (SPEC §39): overlapping toggles raced, and break-pane without a target moved every sidebar
+    into one session's stash window. Runs the header's `≡ sidebar` script on the ui server."""
     import subprocess
     from pathlib import Path
+    from force import cli
     cockpit = env.make_cockpit()
-    for n in ("aa", "bb", "cc"):
-        with locked(env.paths.home) as reg:
-            e = reg.add(n, _uuid(), "/tmp")
-        cockpit.create(e)
-        assert wait_for(lambda n=n: cockpit.agent_pane(n) is not None)
+    with locked(env.paths.home) as reg:
+        for n in ("aa", "bb", "cc"):
+            reg.add(n, _uuid(), "/tmp")
+    names = [cli.build_ui_session(cockpit, n, f"ui-{n}", 120, 30) for n in ("aa", "bb", "cc")]
+    ui = cockpit.ui_tmux
     script = Path(__file__).resolve().parent.parent / "share" / "sidebar-toggle.sh"
-    sock = cockpit.tmux.run("display", "-p", "#{socket_path}")
+    sock = ui.run("display", "-p", "#{socket_path}")
     procs = [subprocess.Popen([str(script), sock, ""]) for _ in range(5)]   # odd -> hidden
     for p in procs:
         p.wait()
-    cockpit.tmux.invalidate()
-    for n in ("aa", "bb", "cc"):
-        sb = [p for p in cockpit.tmux.panes() if p.role == "sidebar" and p.session == n]
+    ui.invalidate()
+    for n in names:
+        sb = [p for p in ui.panes() if p.role == "sidebar" and p.session == n]
         assert len(sb) == 1                                   # still its own session's sidebar
-        assert "sidebar" not in _geom(cockpit, n)                 # parked, not in the agent window
-    assert cockpit.tmux.get_option("@force_sidebar_hidden") == "1"
+        assert "sidebar" not in _geom(ui, n)                 # parked, not in the agent window
+    assert ui.get_option("@force_sidebar_hidden") == "1"
     subprocess.run([str(script), sock, ""], check=True)       # show
-    cockpit.tmux.invalidate()
-    for n in ("aa", "bb", "cc"):
-        g = _geom(cockpit, n)
+    ui.invalidate()
+    for n in names:
+        g = _geom(ui, n)
         assert g["sidebar"][0] == 0 and g["sidebar"][2] == 29 and g["sidebar"][3] == g["sidebar"][4]
 
 

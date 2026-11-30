@@ -442,7 +442,6 @@ def test_tick_subprocess_count_steady_state(env, monkeypatch):
     cockpit = env.make_cockpit()
     for i in range(5):
         add_live(cockpit, f"s{i}")
-    assert wait_for(lambda: sum(1 for p in cockpit.tmux.panes() if p.role == "sidebar") == 5)
     d = Daemon(cockpit, FakeClock())
     d.tick()
     d.tick()  # warm up: switch targets written, caches settled

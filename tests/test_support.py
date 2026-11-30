@@ -75,7 +75,7 @@ def test_pr_link_and_conventional_titles():
     assert url.startswith("https://github.com/zalandemeter/force/compare/main...alice:force:fix/12-sidebar-flicker?")
     assert _q(url) == {"quick_pull": "1", "title": "fix(sidebar): stop the flicker", "body": "Fixes #12"}
     assert support.CONVENTIONAL.match("fix(sidebar): stop the flicker")
-    assert support.CONVENTIONAL.match("feat!: drop classic layout")
+    assert support.CONVENTIONAL.match("feat!: drop the old parser")
     assert not support.CONVENTIONAL.match("Fix the sidebar")
     assert support.pr_body(12, "More text.") == "More text.\n\nFixes #12\n\nMade with Chuck, Force's assistant."
     assert support.comment_link(7).endswith("/issues/7#issuecomment-new")
@@ -274,11 +274,10 @@ def test_snapshot_marks_chuck():
 
 # --- the menu --------------------------------------------------------------------------------------------------
 def test_question_mark_asks_chuck_and_k_shows_the_keys():
-    for mode in ("classic", "split"):
-        text = menus.render(mode)
-        assert 'Ask Chuck…" "?"' in text and "support --ui" in text      # after the item's icon format
-        assert 'Keys…" "k"' in text and "show-help.sh" in text
-    assert "FORCE_WINDOW=#{window_id}" in menus.render("split")
+    text = menus.render()
+    assert 'Ask Chuck…" "?"' in text and "support --ui" in text      # after the item's icon format
+    assert 'Keys…" "k"' in text and "show-help.sh" in text
+    assert "FORCE_WINDOW=#{window_id}" in text
 
 
 # --- the CLI ---------------------------------------------------------------------------------------------------
@@ -522,10 +521,8 @@ def test_the_brief_sends_vulnerabilities_by_email():
 
 # --- Chuck over a remote: his session in the main pane, the remote's list stays (SPEC §50) ------------------------
 def test_chuck_over_a_remote_and_back(env, monkeypatch):
-    import dataclasses
     from force import remote
     cockpit = env.make_cockpit()
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
     monkeypatch.setattr(remote, "remote_tmux", lambda paths, r, run=None: "tmux")
     remote.save(cockpit.paths, [remote.Remote("devbox", "devbox")])
     name = cli.build_ui_session(cockpit, "portal", "ui-r", 120, 30, remote.get(cockpit.paths, "devbox"))
@@ -554,10 +551,9 @@ def test_chuck_over_a_remote_and_back(env, monkeypatch):
 
 
 def test_menu_dialogs_restore_the_host_first():
-    split = menus.render("split")
+    split = menus.render()
     for kind in ("jump", "new", "archived"):
         assert f"ui-main --window #{{window_id}} --wait --dialog {kind} --client #{{client_name}}" in split
-    assert "ui-main" not in menus.render("classic")
 
 
 # --- the agent and the model follow the settings (SPEC §50) ------------------------------------------------------

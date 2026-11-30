@@ -125,10 +125,9 @@ def test_setup_refuses_in_an_instance(monkeypatch, capsys):
 
 # --- tmux: menus and configs ---------------------------------------------------------------------------------
 def test_menus_run_the_launcher_tmux_names():
-    for mode in ("classic", "split"):
-        text = menus.render(mode)
-        assert ".local/bin/force" not in text
-        assert "$FORCE_BIN dialog" in text
+    text = menus.render()
+    assert ".local/bin/force" not in text
+    assert "$FORCE_BIN dialog" in text
 
 
 @pytest.mark.parametrize("conf", ["tmux.conf", "tmux-ui.conf"])

@@ -79,21 +79,31 @@ def test_get_paths_overrides(tmp_path, monkeypatch):
 def test_load_config_missing_returns_defaults(tmp_path):
     cfg = load_config(tmp_path / "nope.json")
     assert cfg == Config()
-    assert cfg.ui == "split"
 
 
 def test_load_config_valid(tmp_path):
     f = tmp_path / "c.json"
     f.write_text(json.dumps({"staleAfterHours": 5, "sidebarWidth": 40, "autoUpgradeSessions": False,
-                           "startGraceSeconds": 7.5, "icons": "on", "layout": "classic", "unreadReplies": False}))
+                           "startGraceSeconds": 7.5, "icons": "on", "unreadReplies": False}))
     cfg = load_config(f)
     assert cfg.stale_hours == 5
     assert cfg.sidebar_width == 40
     assert cfg.auto_upgrade is False
     assert cfg.start_grace_seconds == 7.5
     assert cfg.glyphs == "rich"           # icons on -> rich
-    assert cfg.ui == "classic"            # layout -> ui
     assert cfg.unread_replies is False
+
+
+def test_legacy_layout_is_ignored_and_dropped_on_write(tmp_path, capsys):
+    """A retired "layout" key (SPEC §39) loads without a warning and is dropped at the next settings write."""
+    f = tmp_path / "settings.json"
+    f.write_text('{"layout": "classic", "intro": false}')
+    cfg = load_config(f)
+    assert cfg.intro is False
+    assert "layout" not in capsys.readouterr().err          # ignored silently
+    save_setting(f, "intro", True)
+    assert "layout" not in json.loads(f.read_text())
+    assert json.loads(f.read_text())["intro"] is True
 
 
 def test_load_config_invalid_json_warns_defaults(tmp_path, capsys):
@@ -218,36 +228,36 @@ def test_load_config_rich_terminals_nonempty(tmp_path, capsys):
 def test_save_setting_keeps_other_keys_order_and_schema(tmp_path):
     f = tmp_path / "settings.json"
     f.write_text('{"$schema": "file:///x.json", "animations": "subtle"}')
-    save_setting(f, "layout", "split")
     save_setting(f, "intro", False)
-    assert f.read_text() == '{\n  "$schema": "file:///x.json",\n  "animations": "subtle",\n  "layout": "split",\n  "intro": false\n}\n'
+    save_setting(f, "unreadReplies", True)
+    assert f.read_text() == '{\n  "$schema": "file:///x.json",\n  "animations": "subtle",\n  "intro": false,\n  "unreadReplies": true\n}\n'
     json.loads(f.read_text())                              # valid JSON
     assert load_config(f).animations == "subtle"
-    assert load_config(f).ui == "split"
     assert load_config(f).intro is False
+    assert load_config(f).unread_replies is True
 
 
 def test_save_setting_creates_missing_file(tmp_path):
     f = tmp_path / "settings.json"
-    save_setting(f, "layout", "classic")
-    assert json.loads(f.read_text()) == {"layout": "classic"}
+    save_setting(f, "intro", False)
+    assert json.loads(f.read_text()) == {"intro": False}
     assert f.read_text().endswith("\n")
 
 
 def test_unset_setting_keeps_other_keys(tmp_path):
     f = tmp_path / "settings.json"
-    f.write_text('{"intro": false, "layout": "classic"}')
+    f.write_text('{"intro": false, "unreadReplies": true}')
     unset_setting(f, "intro")
-    assert json.loads(f.read_text()) == {"layout": "classic"}
+    assert json.loads(f.read_text()) == {"unreadReplies": True}
     unset_setting(f, "intro")                             # no key: nothing changes, no error
-    assert json.loads(f.read_text()) == {"layout": "classic"}
+    assert json.loads(f.read_text()) == {"unreadReplies": True}
 
 
 def test_save_setting_refuses_invalid_file(tmp_path):
     f = tmp_path / "settings.json"
     f.write_text("not json")
     with pytest.raises(ValueError):
-        save_setting(f, "layout", "split")
+        save_setting(f, "intro", False)
     assert f.read_text() == "not json"                     # never overwritten
 
 
@@ -284,7 +294,6 @@ def test_parse_value_numbers(tmp_path):
 
 
 def test_parse_value_choices_and_unknown(tmp_path):
-    assert parse_value("layout", "classic") == "classic"
     assert parse_value("icons", "on") == "on"
     with pytest.raises(ValueError):
         parse_value("icons", "rich")                     # public value is "on", not the Config field "rich"

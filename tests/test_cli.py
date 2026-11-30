@@ -90,7 +90,7 @@ def fakes(monkeypatch, tmp_path):
     }
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    (tmp_path / "settings.json").write_text(json.dumps({"layout": "classic", "sharing": True}))  # sharing is off by default (parked)
+    (tmp_path / "settings.json").write_text(json.dumps({"sharing": True}))  # sharing is off by default (parked)
     claude = tmp_path / "bin" / "claude"          # a stand-in, so `force new` finds Claude Code on any machine
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text("#!/bin/sh\nexit 0\n")
@@ -113,6 +113,27 @@ def test_version_flag(monkeypatch, capsys, version, shown):
     assert capsys.readouterr().out.strip() == shown
 
 
+def test_ui_subcommand(capsys):
+    """`force ui` is kept for older uis (SPEC §39): prints split, `ui split` changes nothing, `ui classic`
+    is refused with the retired note."""
+    assert cli.main(["ui"]) == 0
+    assert capsys.readouterr().out.strip() == "split"
+    assert cli.main(["ui", "split"]) == 0
+    assert capsys.readouterr().out == ""
+    assert cli.main(["ui", "classic"]) == 1
+    assert "the classic layout was retired: Force always uses split" in capsys.readouterr().err
+    assert cli.main(["ui", "bogus"]) == 2
+    assert "usage: force ui [split]" in capsys.readouterr().err
+
+
+def test_help_does_not_list_ui(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["--help"])
+    out = capsys.readouterr().out
+    # the subcommands are listed in a column; `ui` must not be one of them (SPEC §39)
+    assert not any(__import__("re").match(r"^\s{0,2}ui(\s|$)", line) for line in out.splitlines())
+
+
 def test_parser_subcommands():
     p = cli.build_parser()
     cases = [
@@ -130,7 +151,6 @@ def test_parser_subcommands():
         (["switch", "portal"], "switch"),
         (["forget", "a"], "forget"),
         (["import", "--dry-run", "--pid", "5", "--name", "x"], "import"),
-        (["sidebar-toggle"], "sidebar-toggle"),
         (["daemon"], "daemon"),
         (["run", "a"], "run"),
         (["sidebar"], "sidebar"),
@@ -976,6 +996,10 @@ def test_attach_plays_intro_before_execvp(fakes, monkeypatch):
     cockpit.cfg = dataclasses.replace(cockpit.cfg, animations="full")
     order = []
     monkeypatch.setattr(cli, "play_intro", lambda *a: order.append("play_intro"))
+    monkeypatch.setattr(cli, "build_ui_session", lambda *a, **k: "ui-x")
+    monkeypatch.setattr(cli, "_register_client_glyphs", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_paint_terminal", lambda *a, **k: False)
+    monkeypatch.setattr(cli, "_spawn_welcome", lambda *a, **k: None)
     monkeypatch.setattr(cli.os, "execvp", lambda *a: order.append("execvp"))
     cli.attach_command(cockpit, None)
     assert order == ["play_intro", "execvp"]
@@ -1389,17 +1413,15 @@ def test_attach_first_run_creates_shell_session(fakes, monkeypatch):
     monkeypatch.setattr(cli, "_services_installed", lambda any_units=False: False)
     monkeypatch.setattr(cli.subprocess, "call", lambda *a, **k: 0)
     monkeypatch.setattr(cli, "_daemon_lock_held", lambda c: True)
-    monkeypatch.setattr(cli, "play_intro", lambda *a: None)
-    monkeypatch.setattr(cli, "_register_client_glyphs", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "_paint_terminal", lambda *a, **k: False)
-    from force.registry import load as _load
 
-    def raise_exit(*a, **k):
+    def stop(*a, **k):
         raise SystemExit(0)
 
-    monkeypatch.setattr(cli, "_exec_tmux", raise_exit)
+    # split is the only layout: attach ends by starting the ui (_attach_ui)
+    monkeypatch.setattr(cli, "_attach_ui", stop)
     with pytest.raises(SystemExit):
         cli.attach_command(cockpit, None)
+    from force.registry import load as _load
     e = _load(cockpit.paths.registry).get("shell")
     assert e is not None and e.extra.get("kind") == "shell"
 
@@ -1418,6 +1440,8 @@ def test_attach_welcome_spawned_once(fakes, monkeypatch):
 
     monkeypatch.setattr(cli.subprocess, "Popen", P)
     monkeypatch.setattr(cli, "_client_glyphs", lambda g: g)   # no fc-list through the fake Popen
+    monkeypatch.setattr(cli, "build_ui_session", lambda *a, **k: "ui-test")
+    monkeypatch.setattr(cli, "play_intro", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_exec_tmux", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_register_client_glyphs", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_paint_terminal", lambda *a, **k: False)

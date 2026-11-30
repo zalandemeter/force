@@ -193,7 +193,7 @@ def _release_of(app) -> str | None:
         return None
 
 
-def watch(paths, release: str | None, ui_mode: str, interval: float = 0.25, heartbeat: float = 2.0,
+def watch(paths, release: str | None, interval: float = 0.25, heartbeat: float = 2.0,
           out=sys.stdout, inp=sys.stdin, link: dict | None = None) -> int:
     """`force watch` (on a host): a hello line, then {"snapshot", "registry"} whenever the snapshot changes
     (and every `heartbeat` seconds: the reader takes a copy older than 5 s for a dead link). Ends when the
@@ -222,7 +222,7 @@ def watch(paths, release: str | None, ui_mode: str, interval: float = 0.25, hear
     if inp is not None:
         threading.Thread(target=_hello_peer, daemon=True).start()
     try:
-        hello = {"proto": PROTO, "version": release, "host": socket.gethostname(), "ui": ui_mode}
+        hello = {"proto": PROTO, "version": release, "host": socket.gethostname(), "ui": "split"}
         if link:
             hello["link"] = link
         out.write(json.dumps({"hello": hello}) + "\n")

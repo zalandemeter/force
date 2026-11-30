@@ -38,10 +38,6 @@ def add_live(cockpit, name, cwd="/tmp"):
     return name
 
 
-def sidebars(cockpit):
-    return [p for p in cockpit.tmux.panes() if p.role == "sidebar"]
-
-
 def agents(cockpit):
     return [p for p in cockpit.tmux.panes() if p.role == "agent"]
 
@@ -104,7 +100,7 @@ def test_no_reload_first_tick_then_reloads(env, monkeypatch):
     d = Daemon(cockpit, clock, watch_dir=watch, validator=validator, reexec=reexec)
     d.tick()  # first tick: baseline, no reload
     assert validations == [] and reexecs == []
-    old_sb = sidebars(cockpit)[0]
+    cl_pid = agents(cockpit)[0].pid
 
     _bump(watch / "mod.py")
     d.tick()                          # notice the change, start debounce
@@ -113,22 +109,17 @@ def test_no_reload_first_tick_then_reloads(env, monkeypatch):
     d.tick()                          # less than 2 s -> still nothing
     assert validations == [] and reexecs == []
     d.clock.advance(2.0)
-    d.tick()                          # debounce passed -> validate, respawn, message, reexec
+    d.tick()                          # debounce passed -> validate, message, reexec
     assert validations == [(True, False)]
     assert reexecs == [1]
     assert events == ["validate", "reexec"]
     assert messages == []   # a successful reload is silent (no toast)
-    # sidebar pane respawned (same pane id, new pid), agent pane untouched
-    assert wait_for(lambda: sidebars(cockpit) and sidebars(cockpit)[0].pid != old_sb.pid)
-    new_sb = sidebars(cockpit)[0]
-    assert new_sb.pane_id == old_sb.pane_id
-    assert agents(cockpit)[0].pid == cl.pid
+    assert agents(cockpit)[0].pid == cl_pid
 
 
 def test_validator_error_skips_and_does_not_revalidate(env, monkeypatch):
     cockpit = env.make_cockpit()
     add_live(cockpit, "portal")
-    sb = sidebars(cockpit)[0]
     cl = agents(cockpit)[0]
     messages = _attach_fake_client(cockpit, monkeypatch)
     watch = _watch(env.tmp)
@@ -148,7 +139,6 @@ def test_validator_error_skips_and_does_not_revalidate(env, monkeypatch):
     assert validations == [(True, False)]
     assert reexecs == []
     assert any("reload skipped" in m for m in messages)
-    assert sidebars(cockpit)[0].pid == sb.pid
     assert agents(cockpit)[0].pid == cl.pid
 
     # same fingerprint is not re-validated on later ticks
@@ -239,41 +229,42 @@ def test_dev_reload_disabled_does_nothing(env, monkeypatch):
     assert validations == [] and reexecs == []
 
 
-def test_dead_sidebar_respawned_at_most_once_per_10s(env):
+def test_dead_ui_sidebar_respawned_at_most_once_per_10s(env):
+    """The daemon's layout step respawns a dead sidebar/header pane in the ui server (SPEC §39), at most
+    once per 10 s; agent panes (here the ui main pane) are never touched by it."""
+    from force import cli
     cockpit = env.make_cockpit()
     add_live(cockpit, "portal")
+    name = cli.build_ui_session(cockpit, "portal", "ui-respawn", 120, 30)
+    ui = cockpit.ui_tmux
     clock = FakeClock()
     d = Daemon(cockpit, clock)
     d._sidebar_respawn = {}          # fresh, so the baseline tick does not rate-limit us
-    d.tick()
-    sb = sidebars(cockpit)[0]
+    main = next(p for p in ui.panes() if p.session == name and p.role == "agent")
+    sb = next(p for p in ui.panes() if p.session == name and p.role == "sidebar")
+    main_pid = main.pid
     os.kill(sb.pid, signal.SIGKILL)          # remain-on-exit on -> pane stays behind, dead
-    assert wait_for(lambda: sidebars(cockpit) and any(p.dead for p in sidebars(cockpit)))
-    # dead agent pane must never be touched by this code path (crash step is the only one)
-    cl = agents(cockpit)[0]
-    os.kill(cl.pid, signal.SIGKILL)
-    assert wait_for(lambda: agents(cockpit) and any(p.dead for p in agents(cockpit)))
-    cl_pid = cl.pid
+    assert wait_for(lambda: any(p.dead for p in ui.panes() if p.session == name and p.role == "sidebar"))
 
-    d._step_sidebar()               # respawn the dead sidebar
-    assert wait_for(lambda: sidebars(cockpit) and not sidebars(cockpit)[0].dead)
-    assert sidebars(cockpit)[0].pid != sb.pid
-    # agent pane untouched by sidebar step
-    assert agents(cockpit)[0].dead and agents(cockpit)[0].pid == cl_pid
+    d._step_sidebar()               # respawn the dead ui sidebar
+    assert wait_for(lambda: (lambda s: s and not s.dead)(
+        next((p for p in ui.panes() if p.session == name and p.role == "sidebar"), None)))
+    # the ui main pane untouched by the sidebar step
+    assert next(p for p in ui.panes() if p.session == name and p.role == "agent").pid == main_pid
 
     # kill the new sidebar again; within 10 s it is NOT respawned
-    sb2 = sidebars(cockpit)[0]
+    sb2 = next(p for p in ui.panes() if p.session == name and p.role == "sidebar")
     os.kill(sb2.pid, signal.SIGKILL)
-    assert wait_for(lambda: sidebars(cockpit) and any(p.dead for p in sidebars(cockpit)))
+    assert wait_for(lambda: any(p.dead for p in ui.panes() if p.session == name and p.role == "sidebar"))
     d._step_sidebar()
-    pid_after = [p for p in sidebars(cockpit)][0].pid
-    assert [p for p in sidebars(cockpit)][0].dead and pid_after == sb2.pid   # unchanged within 10 s
+    sb3 = next(p for p in ui.panes() if p.session == name and p.role == "sidebar")
+    assert sb3.dead and sb3.pid == sb2.pid      # unchanged within 10 s
 
     # after >10 s it is respawned again
     d.clock.advance(11.0)
     d._step_sidebar()
-    assert wait_for(lambda: sidebars(cockpit) and not sidebars(cockpit)[0].dead)
-    assert sidebars(cockpit)[0].pid != sb2.pid
+    assert wait_for(lambda: (lambda s: s and not s.dead)(
+        next((p for p in ui.panes() if p.session == name and p.role == "sidebar"), None)))
 
 
 def test_symlink_watch_swap_detected(env, monkeypatch):
@@ -306,9 +297,9 @@ def test_symlink_watch_swap_detected(env, monkeypatch):
     assert validations == [(True, False)]
 
 
-def test_config_change_reexecs_and_respawns_ui(env, monkeypatch):
-    """settings.json is read only at start: creating or changing it re-execs the daemon and respawns the
-    sidebars (their flags come from it); Claude panes stay. No validation (load_config tolerates all)."""
+def test_config_change_reexecs(env, monkeypatch):
+    """settings.json is read only at start: creating or changing it re-execs the daemon (SPEC §39); agent
+    panes stay. No validation (load_config tolerates all)."""
     cockpit = env.make_cockpit()
     add_live(cockpit, "portal")
     cl = agents(cockpit)[0]
@@ -320,14 +311,12 @@ def test_config_change_reexecs_and_respawns_ui(env, monkeypatch):
                validator=lambda cp, cc: (validations.append((cp, cc)) or None),
                reexec=lambda: reexecs.append(1))
     d.tick()
-    old_sb = sidebars(cockpit)[0]
     env.paths.config_file.write_text('{"animations": "subtle"}')      # created
     d.tick()
     d.clock.advance(3.0)
     d.tick()
     assert reexecs == [1]
     assert validations == [(False, False)]
-    assert wait_for(lambda: sidebars(cockpit) and sidebars(cockpit)[0].pid != old_sb.pid)
     assert agents(cockpit)[0].pid == cl.pid
     _bump(env.paths.config_file)                                      # changed
     d.tick()

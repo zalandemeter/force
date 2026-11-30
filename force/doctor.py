@@ -155,12 +155,8 @@ def check(cockpit, *, systemd: bool = True) -> list[Problem]:
 
     rows = _window_rows(tmux)
     windows = _windows(rows)
-    window_of = {r["pane_id"]: r for r in rows}
     session_names = {p.session for p in panes}
     live_names = {e.name for e in reg.live()}
-
-    sidebar_on = cockpit.sidebar_enabled()
-    hidden = tmux.get_option("@force_sidebar_hidden") == "1"
 
     for entry in reg.live():
         name = entry.name
@@ -169,59 +165,22 @@ def check(cockpit, *, systemd: bool = True) -> list[Problem]:
             continue
         sp = [p for p in panes if p.session == name]
         agent = [p for p in sp if p.role == "agent"]
-        headers = [p for p in sp if p.role == "header"]
-        sidebars = [p for p in sp if p.role == "sidebar"]
 
         if not agent:
             problems.append(Problem("no-agent", name, "no agent pane", True))
-        if cockpit.split:
-            # split mode (SPEC §39): host sessions hold only their main pane; the daemon removes the rest
-            extra = [p for p in sp if p.role != "agent"]
-            if extra:
-                problems.append(Problem("split-extra-pane", name,
-                                        f"{len(extra)} pane(s) besides the main pane (split mode)", False))
-            continue
-        if len(headers) == 0:
-            problems.append(Problem("header-missing", name, "missing header pane", True))
-        elif len(headers) > 1:
-            problems.append(Problem("header-dup", name, f"{len(headers)} header panes", True))
-        if sidebar_on:
-            if len(sidebars) == 0:
-                problems.append(Problem("sidebar-missing", name, "missing sidebar pane", True))
-            elif len(sidebars) > 1:
-                problems.append(Problem("sidebar-dup", name, f"{len(sidebars)} sidebar panes", True))
-            if agent:
-                cwin = window_of.get(agent[0].pane_id, {}).get("window_id")
-                for sb in sidebars:
-                    swin = window_of.get(sb.pane_id, {}).get("window_id")
-                    if hidden and swin == cwin:
-                        problems.append(Problem(
-                            "sidebar-placement", name,
-                            "sidebar in the agent window while hidden", True))
-                        break
-                    if not hidden and swin != cwin:
-                        problems.append(Problem(
-                            "sidebar-placement", name,
-                            "sidebar parked while not hidden", True))
-                        break
+        # split mode (SPEC §39): host sessions hold only their main pane; the daemon removes the rest
+        extra = [p for p in sp if p.role != "agent"]
+        if extra:
+            problems.append(Problem("split-extra-pane", name,
+                                    f"{len(extra)} pane(s) besides the main pane (split mode)", False))
 
-    # stray windows: in live sessions, any window with index != 0 that is not a force-stash window that
-    # actually holds that session's sidebar.
+    # stray windows: in live sessions, a window beyond index 0 is always wrong (split mode, SPEC §39).
     for (sess, _wid), win in windows.items():
         if sess not in live_names:
             continue                            # orphan sessions are reported, never touched here
         if win["index"] == "0":
             continue
-        if cockpit.split:
-            problems.append(Problem("stray-window", sess, f"extra window {win['name']!r} (split mode)", True))
-            continue
-        is_stash = win["name"] == "force-stash"
-        has_sidebar = "sidebar" in win["roles"]
-        if not is_stash or not has_sidebar:
-            problems.append(Problem(
-                "stray-window", sess,
-                f"window {win['name']!r} (index {win['index']}) is not a force-stash with a sidebar",
-                True))
+        problems.append(Problem("stray-window", sess, f"extra window {win['name']!r} (split mode)", True))
 
     # orphan tmux sessions: not a live registry session. Not fixable (may be archived / being created).
     for sess in session_names:
@@ -229,8 +188,7 @@ def check(cockpit, *, systemd: bool = True) -> list[Problem]:
             problems.append(Problem(
                 "orphan-session", sess, "tmux session not in the live registry", False))
 
-    if cockpit.split:
-        problems += _check_ui(cockpit)
+    problems += _check_ui(cockpit)
 
     cockpit_state = tmux.get_option("@force_state")
     cockpit_app = tmux.get_option("@force_app")
@@ -306,21 +264,6 @@ def repair(cockpit, problems: list[Problem]) -> list[str]:
         elif p.code == "no-agent":
             cockpit.restart(p.session)
             lines.append(f"fixed no-agent: restarted {p.session}")
-        elif p.code == "header-missing":
-            cockpit.ensure_header(p.session)
-            lines.append(f"fixed header-missing: added header to {p.session}")
-        elif p.code == "header-dup":
-            cockpit.dedupe_sidebars()
-            lines.append(f"fixed header-dup: removed extra headers in {p.session}")
-        elif p.code == "sidebar-missing":
-            cockpit.ensure_sidebar(p.session)
-            lines.append(f"fixed sidebar-missing: added sidebar to {p.session}")
-        elif p.code == "sidebar-dup":
-            cockpit.dedupe_sidebars()
-            lines.append(f"fixed sidebar-dup: removed extra sidebars in {p.session}")
-        elif p.code == "sidebar-placement":
-            _fix_placement(cockpit, p.session)
-            lines.append(f"fixed sidebar-placement: restored sidebar position in {p.session}")
         elif p.code == "stray-window":
             _fix_stray_windows(cockpit, p.session)
             lines.append(f"fixed stray-window: removed stray windows in {p.session}")
@@ -335,26 +278,6 @@ def _entry(cockpit, name):
     from .registry import locked
     with locked(cockpit.paths.home) as reg:
         return reg.get(name)
-
-
-def _fix_placement(cockpit, name) -> None:
-    hidden = cockpit.tmux.get_option("@force_sidebar_hidden") == "1"
-    rows = _window_rows(cockpit.tmux)
-    window_of = {r["pane_id"]: r for r in rows}
-    panes = cockpit.tmux.panes()
-    agent = next((p for p in panes if p.session == name and p.role == "agent"), None)
-    cwin = window_of.get(agent.pane_id, {}).get("window_id") if agent else None
-    for sb in (p for p in panes if p.session == name and p.role == "sidebar"):
-        swin = window_of.get(sb.pane_id, {}).get("window_id")
-        if hidden and cwin and swin == cwin:
-            cockpit.tmux.run("break-pane", "-d", "-s", sb.pane_id, "-t", f"={name}:",
-                         "-n", "force-stash")
-            return
-        if not hidden and agent and swin != cwin:
-            cockpit.tmux.run("join-pane", "-d", "-h", "-b", "-f",
-                         "-l", str(cockpit.cfg.sidebar_width), "-s", sb.pane_id,
-                         "-t", agent.pane_id)
-            return
 
 
 def _fix_stray_windows(cockpit, name) -> None:

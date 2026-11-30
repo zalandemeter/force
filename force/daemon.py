@@ -1095,9 +1095,9 @@ class Daemon:
         self._pinfo_dirty = True
 
     def _publish_host_style(self) -> None:
-        """SPEC §45 text colour: in split mode the host server forces no text colour, so default-coloured text (and
-        dim on it) reaches each terminal's ui window, which decides; classic keeps tmux.conf's theme."""
-        style = f"bg=#{config.THEME_BG}" if self.cockpit.split else f"fg=#{config.THEME_FG},bg=#{config.THEME_BG}"
+        """SPEC §45 text colour: the host server forces no text colour, so default-coloured text (and dim on it)
+        reaches each terminal's ui window, which decides."""
+        style = f"bg=#{config.THEME_BG}"
         if style == self._host_style:
             return
         for opt in ("window-style", "window-active-style"):
@@ -1667,34 +1667,7 @@ class Daemon:
     def _step_sidebar(self) -> None:
         if self._skipping:
             return
-        if self.cockpit.split:
-            self._split_layout()
-            return
-        # Robustness (always on, independent of dev_reload): a dead sidebar or header pane is
-        # respawned, at most once per 10 s of clock time per session and role. Agent panes are
-        # never touched here (crash handling is the only path that may respawn them).
-        now = self.clock()
-        enabled = self.cockpit.sidebar_enabled()
-        for p in self.cockpit.tmux.panes():
-            if p.role not in ("sidebar", "header") or not p.dead:
-                continue
-            if p.role == "sidebar" and not enabled:
-                continue
-            key = f"{p.session}/{p.role}"
-            last = self._sidebar_respawn.get(key)
-            if last is not None and now - last < _SIDEBAR_RESPAN_INTERVAL:
-                continue
-            self._sidebar_respawn[key] = now
-            self.cockpit.tmux.respawn_pane(p.pane_id, self.cockpit.role_command(p.role))
-            print(f"force: respawned {p.role} {p.session}", file=sys.stderr)
-        for e in self._live():
-            if self.cockpit.ensure_header(e.name):
-                print(f"force: added header pane to {e.name}", file=sys.stderr)
-            if enabled and self.cockpit.ensure_sidebar(e.name):
-                print(f"force: added sidebar pane to {e.name}", file=sys.stderr)
-        removed = self.cockpit.dedupe_sidebars()
-        if removed:
-            print(f"force: removed {removed} duplicate sidebar/header pane(s)", file=sys.stderr)
+        self._split_layout()
 
     def _viewed_sessions(self) -> set[str]:
         """The sessions a client shows: any terminal, a `force api` view (control mode), but not a client a frontend
@@ -1773,8 +1746,9 @@ class Daemon:
                     _log("respawn", e)
 
     def _split_layout(self) -> None:
-        """Split mode (SPEC §39): host sessions hold only their main pane (sidebar/header panes and stash
-        windows from classic mode are removed); dead sidebar/header panes in the ui server are respawned."""
+        """SPEC §39: host sessions hold only their main pane (leftover sidebar/header panes and force-stash
+        windows from an old classic install are removed, the migration); dead sidebar/header panes in the ui
+        server are respawned."""
         host = self.cockpit.tmux
         removed = 0
         for p in host.panes():

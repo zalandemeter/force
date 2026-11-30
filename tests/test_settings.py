@@ -15,7 +15,7 @@ def test_schema_is_draft07_object():
     assert s["$schema"] == "http://json-schema.org/draft-07/schema#"
     assert s["type"] == "object" and s["additionalProperties"] is False
     assert s["properties"]["animations"]["enum"] == ["full", "subtle", "off"]
-    assert s["properties"]["layout"]["default"] == "split"      # new installs get split
+    assert "layout" not in s["properties"]                     # retired: no layout setting (SPEC §39)
     assert s["properties"]["introCellAspect"]["type"] == "number"
     assert s["properties"]["sidebarWidth"]["type"] == "integer"
 
@@ -42,8 +42,7 @@ def test_settings_prints_public_with_default_markers(env, monkeypatch, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split() == ["animations", "full", "(default)"]
     assert ['opencodeManaged', 'false', '(default)'] in [l.split() for l in lines]
-    # the fixture's settings.json sets layout, so it prints without a default marker
-    assert ['layout', 'classic'] in [l.split() for l in lines] and "layout  classic  (default)" not in lines
+    assert ['animations', 'full', '(default)'] in [l.split() for l in lines]
     assert not any(l.startswith("crashRestartMax") for l in lines)      # advanced hidden
 
 
@@ -55,18 +54,18 @@ def test_settings_all_and_json(env, monkeypatch, capsys):
     assert ['opencodeManaged', 'false', '(default)'] in [l.split() for l in out.splitlines()]
     assert cli.main(["settings", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["layout"] == "classic" and data["icons"] == "auto" and data["opencodeManaged"] is False
+    assert "layout" not in data and data["icons"] == "auto" and data["opencodeManaged"] is False
 
 
 def test_settings_set_unset(env, monkeypatch, capsys):
     cockpit = _cli(env, monkeypatch, env.tmp)
-    assert cli.main(["settings", "set", "layout", "split"]) == 0
+    assert cli.main(["settings", "set", "intro", "false"]) == 0
     out = capsys.readouterr().out
-    assert "layout = split" in out and "daemon reloads" in out
-    assert json.loads(env.paths.config_file.read_text())["layout"] == "split"
+    assert "intro = False" in out and "daemon reloads" in out
+    assert json.loads(env.paths.config_file.read_text())["intro"] is False
     capsys.readouterr()                              # drop the unset note
-    assert cli.main(["settings", "unset", "layout"]) == 0
-    assert "layout" not in json.loads(env.paths.config_file.read_text())
+    assert cli.main(["settings", "unset", "intro"]) == 0
+    assert "intro" not in json.loads(env.paths.config_file.read_text())
     capsys.readouterr()                              # drop the unset note
     assert cli.main(["settings", "path"]) == 0
     assert capsys.readouterr().out.strip() == str(env.paths.config_file)
@@ -81,6 +80,15 @@ def test_settings_set_bad_key_and_bad_value_exit_1(env, monkeypatch, capsys):
     assert cli.main(["settings", "set", "animations", "fast"]) == 1
     assert "must be one of" in capsys.readouterr().err
     assert cli.main(["settings", "unset", "bogus"]) == 1
+
+
+def test_settings_set_layout_is_refused(env, monkeypatch, capsys):
+    """The classic layout was retired (SPEC §39): setting it is refused."""
+    _cli(env, monkeypatch, env.tmp)
+    assert cli.main(["settings", "set", "layout", "split"]) == 1
+    assert "the classic layout was retired: Force always uses split" in capsys.readouterr().err
+    assert cli.main(["settings", "set", "layout", "classic"]) == 1
+    assert "the classic layout was retired: Force always uses split" in capsys.readouterr().err
 
 
 def test_settings_edit_creates_and_validates(env, monkeypatch, capsys):

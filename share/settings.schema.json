@@ -53,15 +53,6 @@
       "default": 10,
       "description": "how long an outdated session must be idle to auto-upgrade"
     },
-    "layout": {
-      "type": "string",
-      "default": "split",
-      "description": "split (ui tmux per terminal) | classic (one tmux)",
-      "enum": [
-        "split",
-        "classic"
-      ]
-    },
     "opencodeManaged": {
       "type": "boolean",
       "default": false,

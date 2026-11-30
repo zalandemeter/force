@@ -303,9 +303,9 @@ def _wait_key() -> str:
 
 
 def _switch(cockpit, name: str) -> int:
-    """Show `name` in this terminal: split mode switches the host's nested client (FORCE_CLIENT, as the dialogs
-    do), classic mode the client the popup belongs to. A ui window showing a remote host (FORCE_HOST) keeps
-    showing it in the sidebar; only its main pane shows Chuck, who runs here (cli.overlay_open)."""
+    """Show `name` in this terminal by switching the host's nested client (FORCE_CLIENT, as the dialogs do). A ui
+    window showing a remote host (FORCE_HOST) keeps showing it in the sidebar; only its main pane shows Chuck, who
+    runs here (cli.overlay_open)."""
     window = os.environ.get("FORCE_WINDOW")
     if os.environ.get("FORCE_HOST") and window:
         # the window shows a remote: Chuck in its main pane, the sidebar keeps the remote's sessions

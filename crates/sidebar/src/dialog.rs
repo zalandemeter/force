@@ -364,15 +364,15 @@ pub struct Dialog {
     pub glyphs: bool,
     pub tier: Tier,
 
-    // split (ui) mode env injected from the display-popup's -e pairs (empty in classic mode).
+    // env injected from the display-popup's -e pairs (any of it may be absent when the pair was not passed).
     force_client: Option<String>,
     remote_host: bool,
     force_session: Option<String>,
 }
 
-/// The split-mode env injected into the dialog through a seam (classic mode == `NO_ENV`): `client` is the
-/// host nested client (every `switch-client` gets `-c`), `session` is the host-own session (the jump dialog's
-/// own session, instead of `display -p` / `list-clients`), `glyphs` overrides the auto tier read.
+/// The env injected into the dialog through a seam: `client` is the host nested client (every `switch-client` gets
+/// `-c`), `session` is the host-own session (the jump dialog's own session, instead of `display -p` /
+/// `list-clients`), `glyphs` overrides the auto tier read.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ForceEnv<'a> {
     pub client: Option<&'a str>,
@@ -388,8 +388,10 @@ fn home_dir() -> String {
 }
 
 impl Dialog {
+    /// Test helper: a dialog without any force-env pairs (as when the popup passed none).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn new(
         kind: Kind,
         name: Option<String>,
         registry: &Path,
@@ -402,7 +404,8 @@ impl Dialog {
         Self::new_with_env(kind, name, registry, snapshot, runner, &ForceEnv::default(), tier, w, h)
     }
 
-    /// Constructor with split-mode force-env (client / session / glyphs). `new` is classic mode (no env).
+    /// Constructor with the dialog env (client / session / glyphs / host) read from the display-popup's -e pairs.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_env(
         kind: Kind,
         name: Option<String>,
@@ -1106,8 +1109,8 @@ impl Dialog {
     }
 
     // ---------------------------------------------------------------- jump session loading
-    /// The `switch-client` argv for `name`: in split mode (FORCE_CLIENT set) it carries `-c <nested>` so the
-    /// host switch targets the right nested client; classic mode is `switch-client -t =name`.
+    /// The `switch-client` argv for `name`: when FORCE_CLIENT is set it carries `-c <nested>` so the host switch
+    /// targets the right nested client; when it is absent (the pair was not passed) the switch has no `-c`.
     fn switch_argv(&self, name: &str) -> Vec<String> {
         let mut argv = vec!["switch-client".to_string()];
         if let Some(c) = self.force_client.as_deref().filter(|c| !c.is_empty()) {

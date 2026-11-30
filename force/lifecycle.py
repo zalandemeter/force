@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import fcntl
 import os
 import shlex
 import json
@@ -64,12 +63,6 @@ class Cockpit:
         self._ui_tmux: Tmux | None = None
 
     @property
-    def split(self) -> bool:
-        """Split mode (SPEC §39): host sessions hold only their main pane; sidebar and header live in
-        the ui tmux server, one ui session per terminal."""
-        return self.cfg.ui == "split"
-
-    @property
     def ui_tmux(self) -> Tmux:
         """The ui tmux server (split mode)."""
         if self._ui_tmux is None:
@@ -95,10 +88,6 @@ class Cockpit:
     def role_command(self, role: str) -> str:
         return self.header_command() if role == "header" else self.sidebar_command()
 
-    def sidebar_hidden(self) -> bool:
-        """The `≡ sidebar` button parks sidebars in a background window (share/sidebar-toggle.sh)."""
-        return self.tmux.get_option("@force_sidebar_hidden") == "1"
-
     def agent_pane(self, name: str):
         """The tmux.Pane with role 'agent' in session `name`, else None."""
         for p in self.tmux.panes():
@@ -115,10 +104,6 @@ class Cockpit:
         w = best.width or DEFAULT_SIZE[0]
         h = best.height or DEFAULT_SIZE[1]
         return (w, h)
-
-    def sidebar_enabled(self) -> bool:
-        """Global tmux option @force_sidebar != 'off' (default on)."""
-        return self.tmux.get_option("@force_sidebar") != "off"
 
     def _entry(self, name: str) -> Entry | None:
         with locked(self.paths.home) as reg:
@@ -145,10 +130,6 @@ class Cockpit:
             raise
         self.tmux.run("set-option", "-p", "-t", pane_id, "@force_role", "agent")
         self.tmux.run("set-option", "-t", entry.name, "remain-on-exit", "on")
-        if not self.split:           # split mode: the ui server draws them (SPEC §39)
-            self.ensure_header(entry.name)
-            if self.sidebar_enabled():
-                self.ensure_sidebar(entry.name)
         self.tmux.select_pane(pane_id)
 
     def stop_agent(self, name: str, timeout: float = 15.0) -> None:
@@ -574,106 +555,5 @@ class Cockpit:
             old_header.unlink()
         self.restart(new)
         return new
-
-    def sidebar_toggle(self) -> bool:
-        """SPEC §7.6; returns the new enabled state."""
-        enabled = self.sidebar_enabled()
-        if enabled:
-            self.tmux.set_option("@force_sidebar", "off")
-            for p in self.tmux.panes():
-                if p.role == "sidebar":
-                    self.tmux.kill_pane(p.pane_id)
-            return False
-        self.tmux.set_option("@force_sidebar", "on")
-        with locked(self.paths.home) as reg:
-            names = [e.name for e in reg.live()]
-        for n in names:
-            self.ensure_sidebar(n)
-        return True
-
-    def _layout_lock(self):
-        self.paths.state.mkdir(parents=True, exist_ok=True)
-        lf = open(self.paths.state / "sidebar.lock", "w")
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        return lf
-
-    def ensure_sidebar(self, name: str) -> bool:
-        """Add the sidebar pane to session `name` if enabled and missing.
-
-        Layout: [sidebar, full window height] | [header / agent]. While the sidebar is hidden it is
-        created in the session's background window `force-stash` instead. The CLI and the daemon both
-        call this; check-and-create runs under a file lock with fresh tmux data and the new pane is
-        tagged in the same tmux command, so two callers can never both add one."""
-        if not self.sidebar_enabled():
-            return False
-        # fast path on the (possibly cached) pane list; the locked re-check below decides creation
-        if any(p.session == name and p.role == "sidebar" for p in self.tmux.panes()):
-            return False
-        with self._layout_lock():
-            self.tmux.invalidate()
-            panes = self.tmux.panes(strict=True)        # never create on a failed listing
-            if not any(p.session == name and p.role == "agent" for p in panes):
-                return False
-            if any(p.session == name and p.role == "sidebar" for p in panes):
-                return False
-            agent = self.agent_pane(name)
-            if agent is None:
-                return False
-            entry = self._entry(name)
-            cwd = entry.cwd if entry else str(self.paths.home)
-            if self.sidebar_hidden():
-                # -d leaves the current pane unchanged, so tag the new pane by id (we hold the lock).
-                pane = self.tmux.run("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={name}:",
-                                     "-n", "force-stash", "-c", cwd, self.sidebar_command())
-                self.tmux.run("set-option", "-p", "-t", pane.strip(), "@force_role", "sidebar")
-            else:
-                # -f: span the full window height, beside both the header and the agent pane.
-                self.tmux.run(
-                    "split-window", "-h", "-b", "-f", "-l", str(self.cfg.sidebar_width),
-                    "-t", agent.pane_id, "-c", cwd, self.sidebar_command(),
-                    ";", "set-option", "-p", "@force_role", "sidebar",
-                )
-                self.tmux.select_pane(agent.pane_id)
-            return True
-
-    def ensure_header(self, name: str) -> bool:
-        """Add the 2-row header pane above the agent pane of session `name` if missing."""
-        # fast path on the (possibly cached) pane list; the locked re-check below decides creation
-        if any(p.session == name and p.role == "header" for p in self.tmux.panes()):
-            return False
-        with self._layout_lock():
-            self.tmux.invalidate()
-            panes = self.tmux.panes(strict=True)        # never create on a failed listing
-            if not any(p.session == name and p.role == "agent" for p in panes):
-                return False
-            if any(p.session == name and p.role == "header" for p in panes):
-                return False
-            agent = self.agent_pane(name)
-            if agent is None:
-                return False
-            entry = self._entry(name)
-            cwd = entry.cwd if entry else str(self.paths.home)
-            self.tmux.run(
-                "split-window", "-v", "-b", "-l", "2", "-t", agent.pane_id, "-c", cwd,
-                self.header_command(), ";", "set-option", "-p", "@force_role", "header",
-            )
-            self.tmux.select_pane(agent.pane_id)
-            return True
-
-    def dedupe_sidebars(self) -> int:
-        """Kill all but the first sidebar and header pane of every session; returns how many."""
-        seen: set[tuple[str, str]] = set()
-        removed = 0
-        panes = sorted(self.tmux.panes(), key=lambda p: int(p.pane_id.lstrip("%") or 0))
-        for p in panes:                      # oldest first: the original pane survives
-            if p.role not in ("sidebar", "header"):
-                continue
-            key = (p.session, p.role)
-            if key in seen:
-                self.tmux.kill_pane(p.pane_id)
-                removed += 1
-            else:
-                seen.add(key)
-        return removed
 
     on_cockpit_kill = staticmethod(lambda name: None)

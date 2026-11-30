@@ -96,10 +96,6 @@ class Config:
     auto_update: bool = True
     # new Claude Code sessions start with Remote Control (SPEC §53): `force new`'s and the New dialog's default
     remote_control: bool = True
-    # classic: sidebar and header panes live in every session window of the host tmux (one server);
-    # split: sessions alone in the host tmux, sidebar/header in a ui tmux per terminal that shows the
-    # session through a nested client (SPEC §39; `force ui split|classic`)
-    ui: str = "split"
     # a shell command run when a session needs you, finishes or stops (SPEC §49.4); "" = off
     notify_command: str = ""
     # also notify about the session a terminal is showing
@@ -124,16 +120,16 @@ class SettingSpec:
     """One user setting: the JSON key in settings.json (camelCase) -> a Config field (snake_case)."""
     key: str            # JSON key
     field: str          # Config field
-    kind: str           # bool | int | port (1024..65535) | number | number0 (>= 0) | choice | icons | layout
-    allowed: tuple      # allowed JSON values for choice/icons/layout (() otherwise)
+    kind: str           # bool | int | port (1024..65535) | number | number0 (>= 0) | choice | icons
+    allowed: tuple      # allowed JSON values for choice/icons (() otherwise)
     public: bool        # shown by `force settings` without --all
     description: str    # one line for the schema
 
 
 # kind -> the JSON types (schema) and how a value maps to the Config field.
-# icons: "auto"|"on"|"off" -> glyphs "auto"|"rich"|"plain"; layout: "split"|"classic" -> ui as-is.
+# icons: "auto"|"on"|"off" -> glyphs "auto"|"rich"|"plain".
 _KIND_TYPE = {"bool": "boolean", "int": "integer", "port": "integer", "number": "number", "number0": "number",
-             "string": "string", "choice": "string", "icons": "string", "layout": "string"}
+             "string": "string", "choice": "string", "icons": "string"}
 _ICONS_JSON = {"auto": "auto", "on": "rich", "off": "plain"}
 _ICONS_FIELD = {"auto": "auto", "rich": "on", "plain": "off"}
 
@@ -154,8 +150,6 @@ SETTINGS = [
                "restart idle outdated agent sessions automatically"),
     SettingSpec("autoUpgradeIdleMinutes", "upgrade_idle_minutes", "number", (), True,
                "how long an outdated session must be idle to auto-upgrade"),
-    SettingSpec("layout", "ui", "layout", ("split", "classic"), True,
-               "split (ui tmux per terminal) | classic (one tmux)"),
     SettingSpec("opencodeManaged", "opencode_managed", "bool", (), True,
                "keep Force's own OpenCode copy on the latest release"),
     SettingSpec("checkForUpdates", "check_updates", "bool", (), True,
@@ -336,10 +330,6 @@ def _check_json(spec: SettingSpec, value) -> object:
         if value not in spec.allowed:
             raise ValueError("must be one of auto, on, off")
         return _ICONS_JSON[value]
-    if kind == "layout":
-        if value not in spec.allowed:
-            raise ValueError("must be one of split, classic")
-        return value
     raise ValueError("unknown kind")
 
 
@@ -377,7 +367,7 @@ def _check_field(spec: SettingSpec, value):
     elif kind == "string":
         if not isinstance(value, str) or not value.strip():
             raise ValueError("must be a non-empty string")
-    else:                                   # choice, icons, layout
+    else:                                   # choice, icons
         allowed = spec.allowed if spec.kind != "icons" else ("auto", "rich", "plain")
         if value not in allowed:
             raise ValueError("not allowed")
@@ -414,6 +404,8 @@ def load_config(path: Path) -> Config:
     for key, value in data.items():
         if key == "$schema":
             continue                              # allowed and ignored
+        if key == "layout":
+            continue                     # the classic layout was retired (SPEC §39): dropped at the next write
         spec = _BY_KEY.get(key)
         if spec is None:
             print(f"force: warning: unknown settings key {key!r} ignored", file=sys.stderr)
@@ -461,6 +453,7 @@ def save_setting(path: Path, key: str, value) -> None:
     except ValueError as e:
         raise ValueError(f"settings {key}: {e}") from None
     data = _read_object(path)
+    data.pop("layout", None)      # the classic layout was retired (SPEC §39): dropped at the next write
     data[key] = value
     _write_json_atomic(path, data)
 
@@ -472,6 +465,7 @@ def unset_setting(path: Path, key: str) -> None:
         raise ValueError(f"unknown settings key {key!r} (public keys: "
                        + ", ".join(s.key for s in SETTINGS if s.public) + ")")
     data = _read_object(path)
+    data.pop("layout", None)      # the classic layout was retired (SPEC §39): dropped at the next write
     if key in data:
         del data[key]
         _write_json_atomic(path, data)

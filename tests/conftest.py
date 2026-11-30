@@ -1,4 +1,3 @@
-import json
 import os
 import shutil
 import subprocess
@@ -117,8 +116,8 @@ def env(tmp_path):
 
     socket = f"forcetest-{uuid.uuid4().hex}"
     sconf = tmp_path / "settings.json"
-    # the fixture's default layout is classic (new installs get split); tests that want split set it themselves
-    sconf.write_text(json.dumps({"layout": "classic"}))
+    # split is the only layout (SPEC §39): no "layout" key at all
+    sconf.write_text("{}\n")
     os.environ["FORCE_HOME"] = str(home)
     os.environ["FORCE_STATE"] = str(state)
     os.environ["FORCE_CLAUDE_DIR"] = str(claude_dir)

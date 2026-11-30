@@ -410,7 +410,7 @@ def test_hint_card_n_sets_the_setting(env, capsys):
     assert net.hint_command(env.paths, env.cfg, "devbox", ui=True, wait_key=lambda: "n") == 0
     assert config.load_config(env.paths.config_file).net_up_hint is False
     assert json.loads(env.paths.config_file.read_text())["netUpHint"] is False
-    assert json.loads(env.paths.config_file.read_text())["layout"] == "classic", "the other settings stay"
+    assert "layout" not in json.loads(env.paths.config_file.read_text()), "no layout key (retired)"
     assert remote.get(env.paths, "devbox").net_up_hint is True, "the host's field stays"
 
 

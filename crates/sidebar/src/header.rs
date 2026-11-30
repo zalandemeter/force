@@ -306,9 +306,8 @@ pub struct Header {
     last_own: Option<String>,
     first_render: bool,
 
-    /// Split (ui) mode state (SPEC §39): the header is a pane on the ui server; `host_own` is the HOST
-    /// session the nested client (name == `nested`) is attached to, used for the pills/current exclude.
-    ui_mode: bool,
+    /// Split (ui) state (SPEC §39): the header is a pane on the ui server; `host_own` is the HOST session the
+    /// nested client (name == `nested`) is attached to, used for the pills/current exclude.
     nested: Option<String>,
     host_own: Option<String>,
     host_tmux: Option<Box<dyn Tmux>>,
@@ -397,7 +396,6 @@ impl Header {
             own_cached_at: None,
             last_own: None,
             first_render: true,
-            ui_mode: false,
             nested: None,
             host_own: None,
             host_tmux: None,
@@ -456,10 +454,10 @@ impl Header {
         false
     }
 
-    /// React to SIGUSR1: the header has no arrival fade, but re-reads the auto glyph tier, re-detects ui mode
-    /// (host-own change may need a @force_session republish), and redraws.
+    /// React to SIGUSR1: the header has no arrival fade, but re-reads the auto glyph tier, re-reads the window
+    /// (a host-own change may need a @force_session republish), and redraws.
     pub fn sigusr1(&mut self) -> bool {
-        self.refresh_ui_mode();
+        self.refresh_window();
         self.refresh_auto_tier()
     }
 
@@ -608,88 +606,74 @@ impl Header {
             .tmux_pane
             .as_ref()
             .and_then(|p| tmux::session_name(self.tmux.as_ref(), p));
-        self.refresh_ui_mode();
+        self.refresh_window();
         true
     }
 
-    /// The session to exclude from attention pills / current: the HOST session in ui mode, else the ui session.
+    /// The session to exclude from attention pills / current: the HOST session (the ui session when the host own has
+    /// not been read yet).
     fn display_own(&self) -> Option<&str> {
-        if self.ui_mode {
-            self.host_own.as_deref()
-        } else {
-            self.own.as_deref()
-        }
+        self.host_own.as_deref()
     }
 
-    /// Re-read split-mode window options and the host-own session (start / SIGUSR1 / every 2 s own re-read).
-    fn refresh_ui_mode(&mut self) {
+    /// Re-read the window options and the host-own session (start / SIGUSR1 / every 2 s own re-read).
+    fn refresh_window(&mut self) {
         let nested = self
             .tmux_pane
             .as_ref()
             .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_nested}"));
         let prev = self.host_own.clone();
-        let nested = nested.filter(|s| !s.is_empty());
-        // a remote still connecting (no nested client yet) is a ui window all the same (SPEC §40, connecting)
-        let connecting = nested.is_none() && !self.shown_host.is_empty();
-        if nested.is_some() || connecting {
-            self.ui_mode = true;
-            self.nested = nested;
-            // rebuilt when the words change (Chuck's overlay, SPEC §50); a handle a test injected is kept
-            let prefix = self
+        // an empty @force_nested is a ui window whose client has not reported yet, still connecting (SPEC §40)
+        self.nested = nested.filter(|s| !s.is_empty());
+        // rebuilt when the words change (Chuck's overlay, SPEC §50); a handle a test injected is kept
+        let prefix = self
+            .tmux_pane
+            .as_ref()
+            .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_host_tmux}"));
+        if self.host_tmux.is_none() || (self.host_tmux_prefix.is_some() && self.host_tmux_prefix != prefix) {
+            self.host_tmux = Some(Box::new(tmux::HostTmux::from_option(prefix.as_deref().unwrap_or(""))));
+            self.host_tmux_prefix = Some(prefix.unwrap_or_default());
+        }
+        self.overlay = self
+            .tmux_pane
+            .as_ref()
+            .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_overlay}"))
+            .map_or(false, |s| !s.is_empty());
+        // a remote shown with a sidebar: the sidebar asks the host and publishes `@force_session` (and signals
+        // this header when it changes), so reading that is enough and costs no round trip (SPEC §40)
+        let published = if self.nested.is_some() && !self.shown_host.is_empty() && !self.overlay
+            && self.window_has_sidebar() {
+            self.tmux_pane
+                .as_ref()
+                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(s) = published {
+            self.host_own = Some(s);
+        } else if let (Some(h), Some(nest)) = (&self.host_tmux, &self.nested) {
+            if let Some(c) = tmux::clients(h.as_ref()).into_iter().find(|c| &c.name == nest) {
+                self.host_own = Some(c.session);
+            }
+        } else if self.host_own.is_none() {
+            // connecting: the session the window is opening
+            self.host_own = self
                 .tmux_pane
                 .as_ref()
-                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_host_tmux}"));
-            if self.host_tmux.is_none() || (self.host_tmux_prefix.is_some() && self.host_tmux_prefix != prefix) {
-                self.host_tmux = Some(Box::new(tmux::HostTmux::from_option(prefix.as_deref().unwrap_or(""))));
-                self.host_tmux_prefix = Some(prefix.unwrap_or_default());
-            }
-            self.overlay = self
-                .tmux_pane
-                .as_ref()
-                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_overlay}"))
-                .map_or(false, |s| !s.is_empty());
-            // a remote shown with a sidebar: the sidebar asks the host and publishes `@force_session` (and signals
-            // this header when it changes), so reading that is enough and costs no round trip (SPEC §40)
-            let published = if self.nested.is_some() && !self.shown_host.is_empty() && !self.overlay
-                && self.window_has_sidebar() {
-                self.tmux_pane
-                    .as_ref()
-                    .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            };
-            if let Some(s) = published {
-                self.host_own = Some(s);
-            } else if let (Some(h), Some(nest)) = (&self.host_tmux, &self.nested) {
-                if let Some(c) = tmux::clients(h.as_ref()).into_iter().find(|c| &c.name == nest) {
-                    self.host_own = Some(c.session);
-                }
-            } else if self.host_own.is_none() {
-                // connecting: the session the window is opening
-                self.host_own = self
-                    .tmux_pane
-                    .as_ref()
-                    .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
-                    .filter(|s| !s.is_empty());
-            }
-            // a pill clicked while connecting: switched now that the client has reported
-            if let (Some(nest), Some(h)) = (self.nested.clone(), &self.host_tmux) {
-                if let Some(target) = self.queued_switch.take() {
-                    if self.host_own.as_deref() != Some(target.as_str()) {
-                        match tmux::switch_client(h.as_ref(), &nest, &target) {
-                            Ok(()) => self.host_own = Some(target),
-                            Err(e) => self.log_error(&format!("switch:{}", target), &e),
-                        }
+                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
+                .filter(|s| !s.is_empty());
+        }
+        // a pill clicked while connecting: switched now that the client has reported
+        if let (Some(nest), Some(h)) = (self.nested.clone(), &self.host_tmux) {
+            if let Some(target) = self.queued_switch.take() {
+                if self.host_own.as_deref() != Some(target.as_str()) {
+                    match tmux::switch_client(h.as_ref(), &nest, &target) {
+                        Ok(()) => self.host_own = Some(target),
+                        Err(e) => self.log_error(&format!("switch:{}", target), &e),
                     }
                 }
             }
-        } else {
-            self.ui_mode = false;
-            self.nested = None;
-            self.queued_switch = None;
-            self.host_tmux = None;
-            self.host_own = self.own.clone();
         }
         if self.host_own != prev {
             self.publish_force_session();
@@ -700,9 +684,6 @@ impl Header {
     /// publishes it otherwise — the header is the fallback for e.g. a `@force_sidebar off` layout). The check
     /// mirrors lifecycle.py, which tags the pane started by `force-sidebar` as `@force_role=sidebar`.
     fn publish_force_session(&mut self) {
-        if !self.ui_mode {
-            return;
-        }
         if self.window_has_sidebar() {
             return;
         }
@@ -870,7 +851,7 @@ impl Header {
     }
 
     fn do_switch(&mut self, name: &str) {
-        if self.ui_mode && self.overlay {
+        if self.overlay {
             // Chuck shown over a remote (SPEC §50): the window's host back in the main pane, on that session
             if let Some(w) = self.tmux_pane.as_ref().and_then(|p| tmux::window_id(self.tmux.as_ref(), p)) {
                 let args = vec!["ui-main".to_string(), "--window".to_string(), w, "--target".to_string(),
@@ -882,51 +863,31 @@ impl Header {
             }
             return;
         }
-        if self.ui_mode {
-            // split mode: switch the HOST nested client, then focus the main pane of my ui window, and optimistically
-            // adopt `name` as host own + publish it (the arrival effect, if any, is the SIGUSR1 tier re-read).
-            let client = match &self.nested {
-                Some(c) => c.clone(),
-                None => {
-                    // a remote still connecting: held until its nested client reports (refresh_ui_mode)
-                    self.queued_switch = Some(name.to_string());
-                    if self.host_own.as_deref() != Some(name) {
-                        self.host_own = Some(name.to_string());
-                        self.publish_force_session();
-                    }
-                    return;
-                }
-            };
-            if let Some(host) = &self.host_tmux {
-                if let Err(e) = tmux::switch_client(host.as_ref(), &client, name) {
-                    self.log_error(&format!("switch:{}", name), &e);
-                }
-            }
-            self.ui_select_main();
-            if self.host_own.as_deref() != Some(name) {
-                self.host_own = Some(name.to_string());
-                self.publish_force_session();
-            }
-            self.refresh_auto_tier(); // arrival effect: as a SIGUSR1 would re-read the tier
-            return;
-        }
-        let client = match self.own_client() {
-            Some(c) => c,
+        // switch the HOST nested client, then focus the main pane of my ui window, and optimistically adopt
+        // `name` as host own + publish it (the arrival effect, if any, is the SIGUSR1 tier re-read).
+        let client = match &self.nested {
+            Some(c) => c.clone(),
             None => {
-                self.log_error(&format!("switch:{}", name), "no client for own session");
+                // a client still connecting: held until its nested client reports (refresh_window)
+                self.queued_switch = Some(name.to_string());
+                if self.host_own.as_deref() != Some(name) {
+                    self.host_own = Some(name.to_string());
+                    self.publish_force_session();
+                }
                 return;
             }
         };
-        if let Err(e) = tmux::switch_client(self.tmux.as_ref(), &client, name) {
-            self.log_error(&format!("switch:{}", name), &e);
-        }
-        if let Some(own) = &self.own {
-            if let Some(pane) = tmux::agent_pane(self.tmux.as_ref(), own) {
-                if let Err(e) = tmux::select_pane(self.tmux.as_ref(), &pane) {
-                    self.log_error(&format!("switch:{}", name), &e);
-                }
+        if let Some(host) = &self.host_tmux {
+            if let Err(e) = tmux::switch_client(host.as_ref(), &client, name) {
+                self.log_error(&format!("switch:{}", name), &e);
             }
         }
+        self.ui_select_main();
+        if self.host_own.as_deref() != Some(name) {
+            self.host_own = Some(name.to_string());
+            self.publish_force_session();
+        }
+        self.refresh_auto_tier(); // arrival effect: as a SIGUSR1 would re-read the tier
     }
 
     /// Focus the main (agent) pane of this header's ui window.
@@ -1407,6 +1368,7 @@ mod tests {
         );
         h.now_ms = NOW;
         h.own = own.map(str::to_string);
+        h.host_own = own.map(str::to_string);
         h.snapshot = snap;
         h
     }
@@ -1425,6 +1387,7 @@ mod tests {
         );
         h.now_ms = NOW;
         h.own = own.map(str::to_string);
+        h.host_own = own.map(str::to_string);
         h.snapshot = snap;
         h
     }
@@ -1720,16 +1683,21 @@ mod tests {
     #[test]
     fn fake_tmux_switch_argv_with_select_pane() {
         let (mut tmux, log) = FakeTmux::new();
-        tmux.session = Some("own".into());
-        tmux.clients_ = vec![Client { name: "c0".into(), session: "own".into(), activity: 11 }];
+        tmux.session = Some("ui-sess".into());
         tmux.agent = Some("%12".into());
+        let (mut host, hlog) = FakeTmux::new();
+        host.clients_ = vec![Client { name: "/dev/pts/42".into(), session: "own".into(), activity: 11 }];
         let spawner: Box<dyn Spawner> = Box::new(FakeSpawner::default());
         let mut h = Header::new(tmux, spawner, PathBuf::from("/nonexistent/snapshot.json"), PathBuf::from("/share"), Some("%10".into()), GlyphArg::Fixed(Tier::Plain), 80);
-        h.own = Some("own".into());
+        h.own = Some("ui-sess".into());
+        h.nested = Some("/dev/pts/42".into());
+        h.host_own = Some("own".into());
+        h.host_tmux = Some(host);
         h.run_action(&Action::Switch("demo".into()));
+        let hlog = hlog.lock().unwrap();
+        assert!(hlog.iter().any(|e| *e == ["switch-client", "-c", "/dev/pts/42", "-t", "=demo"]), "host switch: {hlog:?}");
+        drop(hlog);
         let log = log.lock().unwrap();
-        let sw = log.iter().find(|e| e.first().map(|s| s.as_str()) == Some("switch-client")).expect("switch-client");
-        assert_eq!(*sw, ["switch-client", "-c", "c0", "-t", "=demo"]);
         let sel = log.iter().find(|e| e.first().map(|s| s.as_str()) == Some("select-pane")).expect("select-pane");
         assert_eq!(*sel, ["select-pane", "-t", "%12"]);
     }
@@ -1745,7 +1713,6 @@ mod tests {
         let spawner: Box<dyn Spawner> = Box::new(FakeSpawner::default());
         let mut h = Header::new(tmux, spawner, PathBuf::from("/nonexistent/snapshot.json"), PathBuf::from("/share"), Some("%10".into()), GlyphArg::Fixed(Tier::Plain), 80);
         h.own = Some("ui-sess".into());
-        h.ui_mode = true;
         h.nested = Some("/dev/pts/42".into());
         h.host_own = Some("s0".into());
         h.host_tmux = Some(host);
@@ -1784,13 +1751,13 @@ sidebar".into()); // list-panes: an agent pane, then a pane with role sidebar
         };
         let asked = |l: &Log| l.lock().unwrap().iter().filter(|e| e.first().map(String::as_str) == Some("list-clients")).count();
         let (mut h, hlog) = make(true, true);
-        h.refresh_ui_mode();
+        h.refresh_window();
         assert_eq!((h.host_own.as_deref(), asked(&hlog)), (Some("s2"), 0), "remote + sidebar: the published session");
         let (mut h, hlog) = make(false, true);
-        h.refresh_ui_mode();
+        h.refresh_window();
         assert_eq!((h.host_own.as_deref(), asked(&hlog)), (Some("s1"), 1), "no sidebar: asks the remote");
         let (mut h, hlog) = make(true, false);
-        h.refresh_ui_mode();
+        h.refresh_window();
         assert_eq!((h.host_own.as_deref(), asked(&hlog)), (Some("s1"), 1), "this machine: asks its tmux");
     }
 
@@ -1806,8 +1773,8 @@ sidebar".into()); // list-panes: an agent pane, then a pane with role sidebar
         h.own = Some("ui-sess".into());
         h.set_hosts(None, "devbox", "here");
         h.host_tmux = Some(host);
-        h.refresh_ui_mode();
-        assert!(h.ui_mode && h.nested.is_none(), "connecting: a ui window without a client");
+        h.refresh_window();
+        assert!(h.nested.is_none(), "connecting: a ui window without a client");
         h.run_action(&Action::Switch("demo".into()));
         assert_eq!(h.host_own.as_deref(), Some("demo"));
         let switches = |l: &Log| l.lock().unwrap().iter().filter(|e| e.contains(&"switch-client".to_string())).cloned()
@@ -1817,7 +1784,7 @@ sidebar".into()); // list-panes: an agent pane, then a pane with role sidebar
         let (mut tmux2, _) = FakeTmux::new();
         tmux2.nested = Some("/dev/pts/42".into());
         h.tmux = tmux2;
-        h.refresh_ui_mode();
+        h.refresh_window();
         assert_eq!(switches(&hlog), vec![vec!["switch-client", "-c", "/dev/pts/42", "-t", "=demo"]]);
         assert_eq!(h.host_own.as_deref(), Some("demo"));
     }
@@ -1906,7 +1873,6 @@ sidebar".into()); // list-panes: an agent pane, then a pane with role sidebar
 
         h.run_action(&Action::Controls);
         h.run_action(&Action::Quit);
-        h.run_action(&Action::Switch("demo".into()));
 
         // only list-clients probes happened (querying for the own session's client), no mutations
         for e in log.lock().unwrap().iter() {
@@ -1922,7 +1888,6 @@ sidebar".into()); // list-panes: an agent pane, then a pane with role sidebar
         for needle in [
             "controls: no client for own session",
             "quit: no client for own session",
-            "switch:demo: no client for own session",
         ] {
             assert!(content.contains(needle), "missing {:?} in log:\n{}", needle, content);
         }
@@ -1956,6 +1921,7 @@ sidebar".into()); // list-panes: an agent pane, then a pane with role sidebar
         h.cascade_start = None;
         h.snapshot = Some(snap(vec![sess("own", 0, State::Working, false, None, false)]));
         h.own = Some("own".into());
+        h.host_own = Some("own".into());
         h.set_now(NOW);
         assert_eq!(h.next_frame_ms(), None, "hidden -> no frame deadline");
     }
