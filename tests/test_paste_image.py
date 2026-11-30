@@ -8,6 +8,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import time
 import uuid
 import zlib
@@ -21,6 +22,9 @@ PASTE_IMAGE = ROOT / "share" / "paste-image.sh"
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 
 MAX = 20 * 1024 * 1024
+# on macOS the script reads the clipboard with osascript (no fake for it), so the tests that need an image from the
+# fake xclip/wl-paste run where those tools are used
+linux_clipboard = pytest.mark.skipif(sys.platform == "darwin", reason="macOS reads its clipboard with osascript")
 
 # A pane whose program is named `claude` (or a version, as the native install shows on macOS, or something else) reads
 # every byte the host tmux writes into it (bracketed pastes included) into a log file. It is a copy of `cat` under that
@@ -227,6 +231,7 @@ def _pasted_path(ctx):
     return files[0]
 
 
+@linux_clipboard
 def test_x11_image_arrives_byte_identical_and_its_path_is_pasted(paste_backend):
     make, run = paste_backend
     ctx = make()
@@ -237,6 +242,7 @@ def test_x11_image_arrives_byte_identical_and_its_path_is_pasted(paste_backend):
     _poll(lambda: ctx["logf"].read_bytes(), b"\x1b[200~" + str(f).encode() + b"\x1b[201~", what="the pane's bytes")
 
 
+@linux_clipboard
 def test_wayland_is_preferred_over_x11(paste_backend):
     make, run = paste_backend
     ctx = make(wayland="wayland-0", display=":99", wl_types="image/jpeg\n")
@@ -275,6 +281,7 @@ def test_non_agent_role_passes_ctrl_v(paste_backend):
     assert not _new_paste_files(ctx)
 
 
+@linux_clipboard
 def test_native_install_named_by_its_version_gets_the_image(paste_backend):
     make, run = paste_backend
     ctx = make(claude="2.1.332")
@@ -300,6 +307,7 @@ def test_no_nested_client_passes_ctrl_v(paste_backend):
     assert not _new_paste_files(ctx)
 
 
+@linux_clipboard
 def test_plain_ssh_quotes_the_host_calls(paste_backend):
     make, run = paste_backend
     ctx = make(ssh=True)
@@ -310,6 +318,7 @@ def test_plain_ssh_quotes_the_host_calls(paste_backend):
     _poll(lambda: ctx["logf"].read_bytes(), b"\x1b[200~" + str(f).encode() + b"\x1b[201~", what="the pane's bytes")
 
 
+@linux_clipboard
 def test_over_20_mib_is_not_pasted(paste_backend):
     make, run = paste_backend
     ctx = make(big=True)
@@ -320,6 +329,7 @@ def test_over_20_mib_is_not_pasted(paste_backend):
 
 
 @pytest.mark.skipif(bool(shutil.which("xclip") or shutil.which("wl-paste")), reason="a real clipboard tool on PATH")
+@linux_clipboard
 def test_desktop_without_a_clipboard_tool_says_what_to_install(paste_backend):
     make, run = paste_backend
     ctx = make()
