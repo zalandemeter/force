@@ -324,14 +324,7 @@ def attach_command(cockpit: Cockpit, name: str | None, no_intro: bool = False, g
         target = _target_session(cockpit, name)
 
     _remember_host(cockpit, "")
-    if cockpit.split:
-        return _attach_ui(cockpit, target, glyphs, no_intro, cell_aspect, term_bg=term_bg, term_fg=term_fg)
-    _register_client_glyphs(cockpit, glyphs)
-    _paint_terminal(term_bg, None)              # classic: the host's theme keeps its text colour (SPEC §45)
-    play_intro(cockpit, no_intro, cell_aspect)
-    _spawn_welcome(cockpit)
-    _exec_tmux(["tmux", "-L", cockpit.paths.tmux_socket, "attach", "-t", "=" + target], term_bg)
-    return 0
+    return _attach_ui(cockpit, target, glyphs, no_intro, cell_aspect, term_bg=term_bg, term_fg=term_fg)
 
 
 def _services_installed(any_units: bool = False) -> bool:
@@ -947,7 +940,7 @@ def watch_command(cockpit: Cockpit) -> int:
     from . import link
     app = cockpit.paths.home / "app"
     release = os.path.basename(os.path.realpath(app)) if app.exists() else None
-    return remote_mod.watch(cockpit.paths, release, cockpit.cfg.ui, link=link.hello_link(cockpit.paths, cockpit.cfg))
+    return remote_mod.watch(cockpit.paths, release, link=link.hello_link(cockpit.paths, cockpit.cfg))
 
 
 def install_to_command(cockpit: Cockpit, dest: str, yes: bool = True) -> int:
@@ -1059,10 +1052,6 @@ def remote_command(cockpit: Cockpit, action: str, name: str | None, dest: str | 
                        capture_output=True, timeout=30)
         print(f"force: {name} switched to split mode (terminals open there: run force again)")
     remote_mod.save(cockpit.paths, rs + [r])
-    if not cockpit.split:
-        # this machine draws the remote's sessions in its ui server: its own sessions must be bare too
-        _write_ui_mode(cockpit, "split")
-        print("force: this machine switched to split mode too (terminals open here: run force again)")
     print(f"added {name}: force --remote {name}")
     return 0
 
@@ -1117,8 +1106,6 @@ def ui_host_command(cockpit: Cockpit, name: str, window: str, attention: bool = 
                 target = _remote_shell(cockpit, remote)
                 if target is None:
                     return note(f"{name}: cannot start a shell session there")
-        elif not cockpit.split:
-            return note("this machine uses the classic layout: force ui split")
         elif target_name:           # a given session here (Chuck's, SPEC §50)
             target = target_name
         elif registry.load(cockpit.paths.registry).live():
@@ -1225,23 +1212,19 @@ def _tmux_quote(word: str) -> str:
 
 
 def ui_command(cockpit: Cockpit, mode: str | None) -> int:
-    """`force ui [classic|split]`: show or set the layout mode (config `ui`, SPEC §39). The daemon converts
-    the host sessions' layout; terminals attached in the other mode have to run `force` again."""
+    """`force ui [split]`: kept for older uis that ask a remote (SPEC §39). Split is the only layout now:
+    `force ui` prints `split`, `force ui split` succeeds and changes nothing, `force ui classic` is refused.
+    Any other argument exits 2 with a usage line."""
     if mode is None:
-        print(cockpit.cfg.ui)
+        print("split")
         return 0
-    if mode == "classic" and remote_mod.load(cockpit.paths):
-        print("force: hosts are shown in split mode only (force host remove them first)", file=sys.stderr)
+    if mode == "split":
+        return 0
+    if mode == "classic":
+        print("force: the classic layout was retired: Force always uses split", file=sys.stderr)
         return 1
-    _write_ui_mode(cockpit, mode)
-    if mode == "classic" and cockpit.ui_tmux.server_running():
-        cockpit.ui_tmux.kill_server()      # its nested views would show the host's own sidebars again
-    print(f"layout: {mode}. Quit (Ctrl+Space q) and run force again in every open terminal.")
-    return 0
-
-
-def _write_ui_mode(cockpit: Cockpit, mode: str) -> None:
-    config.save_setting(cockpit.paths.config_file, "layout", mode)
+    print("usage: force ui [split]", file=sys.stderr)
+    return 2
 
 
 LINK_SETTINGS = ("directLink", "linkPort")
@@ -1270,6 +1253,9 @@ def settings_command(cockpit: Cockpit, action: str | None, key: str | None, valu
         print(path)
         return 0
     if action == "set":
+        if key == "layout":
+            print("force: the classic layout was retired: Force always uses split", file=sys.stderr)
+            return 1
         try:
             typed = config.parse_value(key, value)
             config.save_setting(path, key, typed)
@@ -1932,11 +1918,6 @@ def move_command(cockpit: Cockpit, name: str, direction: str) -> int:
     return 0
 
 
-def sidebar_toggle_command(cockpit: Cockpit) -> int:
-    cockpit.sidebar_toggle()
-    return 0
-
-
 def share_command(cockpit: Cockpit, name: str, user: str, write_: bool) -> int:
     """`force share NAME --user USER [--write]`: share a LIVE registry session (shells allowed) with an
     existing account other than yourself. Stores mode "w" if --write else "r"; re-sharing changes the mode."""
@@ -2529,7 +2510,7 @@ def _spawn_welcome(cockpit: Cockpit) -> None:
         tty = os.ttyname(0)
     except OSError:
         return
-    sock = cockpit.paths.ui_socket if cockpit.split else cockpit.paths.tmux_socket
+    sock = cockpit.paths.ui_socket
     sh = (f'sleep 2; tmux -L {shlex.quote(sock)} display-message '
           f'-c {shlex.quote(tty)} -d 9000 {shlex.quote(_WELCOME_TEXT)}')
     try:
@@ -2817,9 +2798,6 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("direction", metavar="up|down|DIR",
                    help="up/down: the sidebar order; a folder: the session's working folder (SPEC §7.7)")
 
-    p = sub.add_parser("ui", help="layout mode: classic (one tmux) or split (ui tmux per terminal, SPEC §39)")
-    p.add_argument("mode", nargs="?", choices=["classic", "split"])
-
     p = sub.add_parser("nested", help="the ui main pane: a nested client of the host (internal)")
     p.add_argument("name")
     p.add_argument("--remote", default=None)
@@ -2993,7 +2971,6 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("user")
     p.add_argument("mode", choices=["r", "w"])
 
-    sub.add_parser("sidebar-toggle", help="toggle sidebars on/off")
     sub.add_parser("daemon", help="run the daemon")
     prun = sub.add_parser("run", help="run a session's agent process (internal)")
     prun.add_argument("name")
@@ -3069,8 +3046,6 @@ def _dispatch(args) -> int:
         if args.direction in ("up", "down"):
             return move_command(cockpit, args.name, args.direction)
         return move_folder_command(cockpit, args.name, args.direction)
-    if cmd == "ui":
-        return ui_command(cockpit, args.mode)
     if cmd == "nested":
         return nested_command(cockpit, args.name, args.remote, args.report)
     if cmd == "nested-report":
@@ -3155,8 +3130,6 @@ def _dispatch(args) -> int:
         return shares_command(cockpit)
     if cmd == "share-proxy":
         return share_proxy_command(cockpit, args.name, args.user, args.mode)
-    if cmd == "sidebar-toggle":
-        return sidebar_toggle_command(cockpit)
     if cmd == "daemon":
         return daemon_command(cockpit)
     if cmd == "run":
@@ -3246,6 +3219,9 @@ def main(argv: list[str] | None = None) -> int:
         # the deprecated alias, with its leading options, goes straight through to fonts.sh's cleanup modes
         return terminals_alias_command(words[1:])
     command_word = _command_word(words)
+    if command_word == "ui":
+        # kept for older uis that ask a remote (SPEC §39): hidden from `force --help` (no subparser)
+        return ui_command(None, words[1] if len(words) > 1 else None)
     if command_word == "net" and "--ui" in words:
         # the sidebar's card is `force net hint --ui HOST`: argparse fills the optional HOST and value before the
         # option and leaves the host after it over ("unrecognized arguments"), so the flag goes last

@@ -149,7 +149,5 @@ def test_mark_unread_command_refusals(env, monkeypatch, capsys):
 def test_mark_unread_is_forwarded_and_in_the_menu():
     assert "mark-unread" in cli._FORWARDED
     assert ("m", "Mark unread", "unread", False) in menus.ITEMS
-    _s, classic = menus.classic()
     _s, split = menus.split()
-    assert "mark-unread '#{session_name}'" in classic["unread"]
     assert "ui-key.sh" in split["unread"] and split["unread"].endswith(' unread"')

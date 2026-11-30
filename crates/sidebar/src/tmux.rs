@@ -353,9 +353,8 @@ pub fn detach_client(t: &dyn Tmux, client: &str) -> Result<(), String> {
     t.run(&args).map(|_| ())
 }
 
-/// `tmux display-popup -E -w W -h H [-c client] [-e K=V]… <command>`. In split (ui) mode `env`
-/// carries the FORCE_CLIENT / FORCE_SESSION / FORCE_GLYPHS pairs; classic mode passes an empty slice so the
-/// argv (and the existing argv tests) stay byte-identical.
+/// `tmux display-popup -E -w W -h H [-c client] [-e K=V]… <command>`. `env` carries the
+/// FORCE_CLIENT / FORCE_SESSION / FORCE_GLYPHS pairs the dialogs read.
 pub fn popup(t: &dyn Tmux, client: Option<&str>, env: &[(String, String)], w: u32, h: u32, command: &str) -> Result<(), String> {
     let mut args: Vec<String> = vec!["display-popup".into(), "-E".into(), "-w".into(), format!("{}", w), "-h".into(), format!("{}", h)];
     if let Some(c) = client {

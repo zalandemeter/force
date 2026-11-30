@@ -83,7 +83,7 @@ def fakes(monkeypatch, tmp_path):
     }
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    (tmp_path / "settings.json").write_text(json.dumps({"layout": "classic", "sharing": True}))  # opencodeManaged stays off
+    (tmp_path / "settings.json").write_text(json.dumps({"sharing": True}))  # opencodeManaged stays off
     fake = FakeTmux()
     cockpit = cli.make_cockpit()
     cockpit.tmux = fake
@@ -108,7 +108,7 @@ def managed_fakes(monkeypatch, tmp_path):
     }
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    (tmp_path / "settings.json").write_text(json.dumps({"layout": "classic", "opencodeManaged": True}))
+    (tmp_path / "settings.json").write_text(json.dumps({"opencodeManaged": True}))
     fake = FakeTmux()
     cockpit = cli.make_cockpit()                 # sets opencode.set_managed(<tmp>/home/opencode) globally
     cockpit.tmux = fake

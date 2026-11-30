@@ -127,10 +127,9 @@ pub struct App {
     last_own: Option<String>,
     first_render: bool,
 
-    /// Split (ui) mode state (SPEC §39): a separate ui-server pane (this sidebar), with a nested HOST client.
-    /// Non-empty `@force_nested` on this pane's window <=> ui mode. `host_own` is the HOST session that
-    /// nested client is attached to; the pane's own ui session (`own`) is kept for client lookups / glyphs / panes.
-    ui_mode: bool,
+    /// Split (ui) state (SPEC §39): a separate ui-server pane (this sidebar), with a nested HOST client. `nested`
+    /// is the nested client's name, empty until that client reports. `host_own` is the HOST session that nested
+    /// client is attached to; the pane's own ui session (`own`) is kept for client lookups / glyphs / panes.
     nested: Option<String>,
     host_own: Option<String>,
     host_tmux: Option<Box<dyn Tmux>>,
@@ -330,7 +329,6 @@ impl App {
             own_cached_at: None,
             last_own: None,
             first_render: true,
-            ui_mode: false,
             nested: None,
             host_own: None,
             host_tmux: None,
@@ -605,13 +603,11 @@ impl App {
             .tmux_pane
             .as_ref()
             .and_then(|p| tmux::session_name(self.tmux.as_ref(), p));
-        // ui-mode detection + host-own resolution (also publishes @force_session when host own changes).
-        self.refresh_ui_mode();
+        // host-own resolution (also publishes @force_session when host own changes).
+        self.refresh_window();
         true
     }
 
-    /// The session to use for display/logic (current-card highlight, attention suppression, viewed, env): the HOST
-    /// session in ui mode, else the pane's own ui session. In classic mode both are the same session.
     /// Chuck's session (SPEC §50): whether this window shows it now, and its state.
     fn chuck_status(&self) -> (bool, Option<State>) {
         let chuck = self.snapshot.as_ref().and_then(|s| s.sessions.iter().find(|s| s.support && !s.archived));
@@ -623,90 +619,75 @@ impl App {
     }
 
     fn display_own(&self) -> Option<&str> {
-        if self.ui_mode {
-            self.host_own.as_deref()
-        } else {
-            self.own.as_deref()
-        }
+        self.host_own.as_deref()
     }
 
-    /// Re-read split-mode window options and the host-own session. Called at start, on SIGUSR1, and every own
-    /// re-read (the 2 s cache). Non-empty `@force_nested` <=> ui mode; host own is the host `list-clients`
-    /// line whose client_name == `@force_nested` (kept on previous value when that client is gone). Publishes
-    /// `@force_session` on the ui server whenever the host own changes (the daemon uses it to update its state).
-    fn refresh_ui_mode(&mut self) {
+    /// Re-read the window options and the host-own session. Called at start, on SIGUSR1, and every own re-read
+    /// (the 2 s cache). `@force_nested` names the host client (empty: a ui window whose client has not reported
+    /// yet); host own is the host `list-clients` line whose client_name == `@force_nested` (kept on previous value
+    /// when that client is gone). Publishes `@force_session` on the ui server whenever the host own changes (the
+    /// daemon uses it to update its state).
+    fn refresh_window(&mut self) {
         let nested = self
             .tmux_pane
             .as_ref()
             .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_nested}"));
         let prev = self.host_own.clone();
-        let nested = nested.filter(|s| !s.is_empty());
-        // a window showing a remote is a ui window before its nested client has reported (SPEC §40, connecting):
-        // never the classic path, whose switch went to this ui server ("can't find session")
-        let connecting = nested.is_none() && !self.remote_host.is_empty();
-        if nested.is_some() || connecting {
-            self.ui_mode = true;
-            self.nested = nested;
-            // the host handle from @force_host_tmux words, rebuilt when they change (Chuck's overlay points them at
-            // this machine and back, SPEC §50); a handle a test injected is kept
-            let prefix = self
-                .tmux_pane
-                .as_ref()
-                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_host_tmux}"));
-            if self.host_tmux.is_none() || (self.host_tmux_prefix.is_some() && self.host_tmux_prefix != prefix) {
-                self.host_tmux = Some(Box::new(tmux::HostTmux::from_option(prefix.as_deref().unwrap_or(""))));
-                self.host_tmux_prefix = Some(prefix.unwrap_or_default());
-            }
-            self.overlay = self
-                .tmux_pane
-                .as_ref()
-                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_overlay}"))
-                .map_or(false, |s| !s.is_empty());
-            let published = std::mem::take(&mut self.usr1_published) && !self.remote_host.is_empty() && !self.overlay;
-            if let (Some(h), Some(nest)) = (&self.host_tmux, &self.nested) {
-                let asked = if published {
-                    self.tmux_pane
-                        .as_ref()
-                        .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
-                        .filter(|s| !s.is_empty())
-                } else {
-                    None
-                };
-                if let Some(s) = asked {
-                    self.host_own = Some(s);
-                } else if let Some(c) = tmux::clients(h.as_ref()).into_iter().find(|c| &c.name == nest) {
-                    if !self.remote_host.is_empty() && self.host_own.is_some() && self.host_own.as_deref() != Some(c.session.as_str()) {
-                        // the host says another session than we knew: the header follows now, not at its own poll
-                        // (it reads what we publish instead of asking the remote itself)
-                        self.signal_header = true;
-                    }
-                    self.host_own = Some(c.session);
-                }
-            } else if self.host_own.is_none() {
-                // connecting: the session the window is opening
-                self.host_own = self
-                    .tmux_pane
+        self.nested = nested.filter(|s| !s.is_empty());
+        // an empty @force_nested is a ui window whose client has not reported yet, still connecting (SPEC §40)
+        // the host handle from @force_host_tmux words, rebuilt when they change (Chuck's overlay points them at
+        // this machine and back, SPEC §50); a handle a test injected is kept
+        let prefix = self
+            .tmux_pane
+            .as_ref()
+            .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_host_tmux}"));
+        if self.host_tmux.is_none() || (self.host_tmux_prefix.is_some() && self.host_tmux_prefix != prefix) {
+            self.host_tmux = Some(Box::new(tmux::HostTmux::from_option(prefix.as_deref().unwrap_or(""))));
+            self.host_tmux_prefix = Some(prefix.unwrap_or_default());
+        }
+        self.overlay = self
+            .tmux_pane
+            .as_ref()
+            .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_overlay}"))
+            .map_or(false, |s| !s.is_empty());
+        let published = std::mem::take(&mut self.usr1_published) && !self.remote_host.is_empty() && !self.overlay;
+        if let (Some(h), Some(nest)) = (&self.host_tmux, &self.nested) {
+            let asked = if published {
+                self.tmux_pane
                     .as_ref()
                     .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if let Some(s) = asked {
+                self.host_own = Some(s);
+            } else if let Some(c) = tmux::clients(h.as_ref()).into_iter().find(|c| &c.name == nest) {
+                if !self.remote_host.is_empty() && self.host_own.is_some() && self.host_own.as_deref() != Some(c.session.as_str()) {
+                    // the host says another session than we knew: the header follows now, not at its own poll
+                    // (it reads what we publish instead of asking the remote itself)
+                    self.signal_header = true;
+                }
+                self.host_own = Some(c.session);
             }
-            // a click held while connecting goes out now (after the next frame, as any click's switch)
-            if let Some(nest) = self.nested.clone() {
-                if let Some(target) = self.queued_switch.take() {
-                    if self.host_own.as_deref() != Some(target.as_str()) {
-                        self.host_own = Some(target.clone());
-                        if self.host_tmux.is_some() {
-                            self.pending_switch = Some((nest, target));
-                        }
+        } else if self.host_own.is_none() {
+            // connecting: the session the window is opening
+            self.host_own = self
+                .tmux_pane
+                .as_ref()
+                .and_then(|p| tmux::pane_option(self.tmux.as_ref(), p, "#{@force_session}"))
+                .filter(|s| !s.is_empty());
+        }
+        // a click held while connecting goes out now (after the next frame, as any click's switch)
+        if let Some(nest) = self.nested.clone() {
+            if let Some(target) = self.queued_switch.take() {
+                if self.host_own.as_deref() != Some(target.as_str()) {
+                    self.host_own = Some(target.clone());
+                    if self.host_tmux.is_some() {
+                        self.pending_switch = Some((nest, target));
                     }
                 }
             }
-        } else {
-            self.ui_mode = false;
-            self.nested = None;
-            self.host_tmux = None;
-            self.queued_switch = None;
-            self.host_own = self.own.clone();
         }
         if self.host_own != prev {
             self.publish_force_session();
@@ -731,9 +712,6 @@ impl App {
     /// `set-option -w -t <$TMUX_PANE> @force_session <host_own>` on the ui server (the sidebar always
     /// publishes the current host own; the header only publishes when no sidebar pane is in its window).
     fn publish_force_session(&mut self) {
-        if !self.ui_mode {
-            return;
-        }
         if let (Some(pane), Some(host_own)) = (&self.tmux_pane, &self.host_own) {
             let _ = tmux::set_window_option(self.tmux.as_ref(), pane, "@force_session", host_own);
         }
@@ -1043,7 +1021,7 @@ impl App {
         // A click proves this window is looked at: the clicked card is current at once. The snapshot's `viewed`
         // follows only after the daemon's next tick (~1 s) and, on a ui on another computer, the snapshot copy.
         self.view_for(CLICK_VIEWED_MS);
-        if self.ui_mode && self.overlay {
+        if self.overlay {
             // Chuck shown over a remote (SPEC §50): the window's host back in the main pane, on this card
             if let Some(w) = self.tmux_pane.as_ref().and_then(|p| tmux::window_id(self.tmux.as_ref(), p)) {
                 let args = vec!["ui-main".to_string(), "--window".to_string(), w, "--target".to_string(),
@@ -1054,50 +1032,33 @@ impl App {
             }
             return;
         }
-        if self.ui_mode {
-            // split mode: switch on the HOST (the nested client), then focus the main pane of my ui window. A
-            // remote still connecting has no nested client yet: the click is held (queued_switch) and sent when
-            // it reports; its card is shown current at once all the same.
-            let client = self.nested.clone();
-            if let Some(p) = tmux::agent_pane(self.tmux.as_ref(), &own) {
-                if let Err(e) = tmux::select_pane(self.tmux.as_ref(), &p) {
-                    self.show_error(format!("select: {}", e));
-                }
-            }
-            self.rest();
-            // optimistic host own + publish, shown in full at once (no fade: it is the answer to a click); the
-            // host switch itself is sent after this frame (run_pending).
-            if self.host_own.as_deref() != Some(target) {
-                self.host_own = Some(target.to_string());
-                self.publish_force_session();
-            }
-            self.current_fade_start = None;
-            if !self.anims.is_off() {
-                self.logo_shine_start = Some(self.now_ms as f64);
-            }
-            self.clicked = Some((target.to_string(), self.now_ms));
-            // no host re-read before that frame either (it is another round trip)
-            self.own_cached_at = Some(std::time::Instant::now());
-            match client {
-                Some(c) if self.host_tmux.is_some() => self.pending_switch = Some((c, target.to_string())),
-                Some(_) => {}
-                None => self.queued_switch = Some(target.to_string()),
-            }
-            return;
-        }
-        // classic: switch on the ui server with the most-recently active client of the own session.
-        let client = self.own_client();
-        if let Some(c) = client {
-            if let Err(e) = tmux::switch_client(self.tmux.as_ref(), &c, target) {
-                self.show_error(format!("switch: {}", e));
-                return;
-            }
-        }
-        self.rest();
+        // switch on the HOST (the nested client), then focus the main pane of my ui window. A window still
+        // connecting has no nested client yet: the click is held (queued_switch) and sent when it reports; its
+        // card is shown current at once all the same.
+        let client = self.nested.clone();
         if let Some(p) = tmux::agent_pane(self.tmux.as_ref(), &own) {
             if let Err(e) = tmux::select_pane(self.tmux.as_ref(), &p) {
                 self.show_error(format!("select: {}", e));
             }
+        }
+        self.rest();
+        // optimistic host own + publish, shown in full at once (no fade: it is the answer to a click); the
+        // host switch itself is sent after this frame (run_pending).
+        if self.host_own.as_deref() != Some(target) {
+            self.host_own = Some(target.to_string());
+            self.publish_force_session();
+        }
+        self.current_fade_start = None;
+        if !self.anims.is_off() {
+            self.logo_shine_start = Some(self.now_ms as f64);
+        }
+        self.clicked = Some((target.to_string(), self.now_ms));
+        // no host re-read before that frame either (it is another round trip)
+        self.own_cached_at = Some(std::time::Instant::now());
+        match client {
+            Some(c) if self.host_tmux.is_some() => self.pending_switch = Some((c, target.to_string())),
+            Some(_) => {}
+            None => self.queued_switch = Some(target.to_string()),
         }
     }
 
@@ -1106,10 +1067,8 @@ impl App {
     fn open_chuck(&mut self) {
         let client = self.own_client();
         let mut env = self.popup_env();
-        if self.ui_mode {
-            if let Some(w) = self.tmux_pane.as_ref().and_then(|p| tmux::window_id(self.tmux.as_ref(), p)) {
-                env.push(("FORCE_WINDOW".to_string(), w));
-            }
+        if let Some(w) = self.tmux_pane.as_ref().and_then(|p| tmux::window_id(self.tmux.as_ref(), p)) {
+            env.push(("FORCE_WINDOW".to_string(), w));
         }
         let command = format!("{} support --ui", tmux::shell_quote(&self.cockpit_bin));
         if let Err(e) = tmux::popup_with(self.tmux.as_ref(), client.as_deref(), &env, 72, 17,
@@ -1145,21 +1104,17 @@ impl App {
 
     fn popup_env(&self) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> = Vec::new();
-        if self.ui_mode {
-            if let Some(n) = &self.nested {
-                env.push(("FORCE_CLIENT".to_string(), n.clone()));
+        if let Some(n) = &self.nested {
+            env.push(("FORCE_CLIENT".to_string(), n.clone()));
+        }
+        if let Some(ho) = &self.host_own {
+            env.push(("FORCE_SESSION".to_string(), ho.clone()));
+        }
+        env.push(("FORCE_GLYPHS".to_string(), crate::glyphs::tier_str(self.tier).to_string()));
+        if let Ok(h) = std::env::var("FORCE_HOST") {
+            if !h.is_empty() {
+                env.push(("FORCE_HOST".to_string(), h));
             }
-            if let Some(ho) = &self.host_own {
-                env.push(("FORCE_SESSION".to_string(), ho.clone()));
-            }
-            env.push(("FORCE_GLYPHS".to_string(), crate::glyphs::tier_str(self.tier).to_string()));
-            if let Ok(h) = std::env::var("FORCE_HOST") {
-                if !h.is_empty() {
-                    env.push(("FORCE_HOST".to_string(), h));
-                }
-            }
-        } else {
-            env.push(("FORCE_GLYPHS".to_string(), crate::glyphs::tier_str(self.tier).to_string()));
         }
         env
     }
@@ -1167,20 +1122,18 @@ impl App {
     fn popup(&mut self, kind: &str, name: Option<&str>, w: u32, h: u32) {
         let client = self.own_client();
         let mut env: Vec<(String, String)> = Vec::new();
-        if self.ui_mode {
-            // split mode: hand the host nested client / host-own session / tier to the dialog as env pairs.
-            if let Some(n) = &self.nested {
-                env.push(("FORCE_CLIENT".to_string(), n.clone()));
-            }
-            if let Some(ho) = &self.host_own {
-                env.push(("FORCE_SESSION".to_string(), ho.clone()));
-            }
-            env.push(("FORCE_GLYPHS".to_string(), crate::glyphs::tier_str(self.tier).to_string()));
-            // the host this ui window shows (SPEC §40): the dialog's commands and tmux calls go there
-            if let Ok(h) = std::env::var("FORCE_HOST") {
-                if !h.is_empty() {
-                    env.push(("FORCE_HOST".to_string(), h));
-                }
+        // hand the host nested client / host-own session / tier to the dialog as env pairs.
+        if let Some(n) = &self.nested {
+            env.push(("FORCE_CLIENT".to_string(), n.clone()));
+        }
+        if let Some(ho) = &self.host_own {
+            env.push(("FORCE_SESSION".to_string(), ho.clone()));
+        }
+        env.push(("FORCE_GLYPHS".to_string(), crate::glyphs::tier_str(self.tier).to_string()));
+        // the host this ui window shows (SPEC §40): the dialog's commands and tmux calls go there
+        if let Ok(h) = std::env::var("FORCE_HOST") {
+            if !h.is_empty() {
+                env.push(("FORCE_HOST".to_string(), h));
             }
         }
         let mut parts = vec![
@@ -1207,12 +1160,9 @@ impl App {
             .map(|c| c.name.clone())
     }
 
-    /// Open the host picker (the `hosts-menu` tmux popup menu) on the ui window's client. Only meaningful in
-    /// split (ui) mode, where the bottom-left host chip is shown; bound to the chip click and the `h` key.
+    /// Open the host picker (the `hosts-menu` tmux popup menu) on the ui window's client, where the bottom-left
+    /// host chip is shown; bound to the chip click and the `h` key.
     fn open_hosts(&mut self) {
-        if !self.ui_mode {
-            return;
-        }
         let client = match self.own_client() {
             Some(c) => c,
             None => {
@@ -2062,10 +2012,10 @@ impl App {
         m::label_x0(self.w, self.chip_width())
     }
 
-    /// Whether the given cell is on the clickable host label: not rail, split (ui) mode, the label is drawn
-    /// (`host_chip_on()`), on the dock's rule, the label plus one `─` each side.
+    /// Whether the given cell is on the clickable host label: not rail, the label is drawn (`host_chip_on()`),
+    /// on the dock's rule, the label plus one `─` each side.
     fn chip_at(&self, x: usize, y: usize) -> bool {
-        if self.rail() || !self.ui_mode || !self.host_chip_on() {
+        if self.rail() || !self.host_chip_on() {
             return false;
         }
         if Some(y) != self.dock_rule_y() {
@@ -2116,15 +2066,13 @@ impl App {
     }
 
     /// Publish where the host chip sits so tmux's own `MouseDown1Pane` binding can open the host picker, using the
-    /// exact same conditions and width as `chip_at`/`chip_width`: only in the full layout, in split (ui) mode, when
-    /// the label is shown (`host_chip_on()`), on the dock's rule. Otherwise publish `None`. Publishes on
-    /// the sidebar's OWN pane's server/pane and only when the value changed since the last frame; a tmux error is not
-    /// retried until the value changes.
+    /// exact same conditions and width as `chip_at`/`chip_width`: only in the full layout, when the label is shown
+    /// (`host_chip_on()`), on the dock's rule. Otherwise publish `None`. Publishes on the sidebar's OWN pane's
+    /// server/pane and only when the value changed since the last frame; a tmux error is not retried until the value
+    /// changes.
     fn publish_menu_hit(&mut self) {
         let Some(pane) = &self.tmux_pane else { return };
-        let hit = if self.rail() || !self.ui_mode {
-            None
-        } else if !self.host_chip_on() {
+        let hit = if self.rail() || !self.host_chip_on() {
             None
         } else {
             self.dock_rule_y()
@@ -2490,11 +2438,11 @@ mod tests {
         glyph: Arc<Mutex<Option<String>>>,
         clients_: Vec<Client>,
         agent: Option<String>,
-        /// value returned for `#{@force_nested}` (None/empty <=> classic mode).
+        /// value returned for `#{@force_nested}` (None/empty = the nested client has not reported yet).
         nested: Option<String>,
         /// value returned for `#{@force_host_tmux}`.
         host_opt: Option<String>,
-        /// argv prefix emulating a HOST tmux handle (ui fakes leave empty so classic logs are unchanged).
+        /// argv prefix emulating a HOST tmux handle (host fakes set one, ui handles record just the args).
         prefix: Vec<String>,
         /// make `switch-client` fail (a host that refuses the switch).
         fail_switch: bool,
@@ -2517,7 +2465,7 @@ mod tests {
 
     impl Tmux for FakeTmux {
         fn run(&self, args: &[String]) -> Result<String, String> {
-            // a host handle records its prefix; the ui handle records just the args (keeps classic logs intact)
+            // a host handle records its prefix; the ui handle records just the args (keeps host and ui logs distinct)
             let mut entry = self.prefix.clone();
             entry.extend(args.iter().cloned());
             self.log.lock().unwrap().push(entry);
@@ -2632,6 +2580,7 @@ mod tests {
         let mut a = App::new(tmux, PathBuf::from("/nonexistent.json"), "/bin/true".into(), None, GlyphArg::Fixed(Tier::Plain), 0, 28, BRAND_H + 2);
         a.set_now(NOW);
         a.own = Some("s2".into());
+        a.host_own = Some("s2".into());
         a.update_from_snapshot(Some(snap), NOW);
         a.build_grid(); // the list follows the own card: it scrolls to s2
         assert!(a.offset > 0);
@@ -2933,7 +2882,6 @@ mod tests {
         tmux.clients_.push(Client { name: "c0".into(), session: "own".into(), activity: 9 });
         let mut a = app_with(tmux);
         a.own = Some("own".into());
-        a.ui_mode = true;
         a.set_now(NOW);
         let snap = Snapshot { link_hints: vec![], update: Some("2.2.0".into()), smoke_failed: None, generated_ms: NOW, latest_version: None, sessions: vec![sess("s0", 0, State::Idle, false, true)], usage: None, limits: vec![] };
         a.update_from_snapshot(Some(snap), NOW);
@@ -3125,6 +3073,7 @@ mod tests {
         a.set_now(NOW);
         a.update_from_snapshot(Some(snap), NOW);
         a.own = Some("own".into());
+        a.host_own = Some("own".into());
         // the needs-you session schedules an attention pulse; clear it so we assert resting colours
         a.fx.attentions.clear();
         a.seen_viewed = true;
@@ -3242,6 +3191,7 @@ mod tests {
         let mut a = app_with(tmux);
         a.set_now(NOW);
         a.own = Some("own".into());
+        a.host_own = Some("own".into());
         a.update_from_snapshot(Some(snap), NOW);
         assert!(a.fx.attentions.is_empty(), "no attention when not viewed");
 
@@ -3256,6 +3206,7 @@ mod tests {
         let mut a = app_with(tmux);
         a.set_now(NOW);
         a.own = Some("own".into());
+        a.host_own = Some("own".into());
         a.update_from_snapshot(Some(snap), NOW);
         assert!(a.fx.attentions.is_empty(), "no attention for the current session");
         a.seen_viewed = true;
@@ -3267,15 +3218,22 @@ mod tests {
     #[test]
     fn activate_switches_then_selects() {
         let (mut tmux, log) = FakeTmux::new();
-        tmux.clients_.push(Client { name: "c0".into(), session: "own".into(), activity: 9 });
+        tmux.session = Some("ui-sess".into());
         tmux.agent = Some("%12".into());
+        let (mut host, hlog) = FakeTmux::new();
+        host.clients_ = vec![Client { name: "/dev/pts/42".into(), session: "own".into(), activity: 9 }];
         let mut a = app_with(tmux);
-        a.own = Some("own".into());
-        a.activate("own");
+        a.own = Some("ui-sess".into());
+        a.nested = Some("/dev/pts/42".into());
+        a.host_own = Some("own".into());
+        a.host_tmux = Some(host);
+        a.activate("next");
+        a.run_pending();
+        // the switch went to the HOST handle, the select-pane to the ui server.
+        let hlog = hlog.lock().unwrap();
+        assert!(hlog.iter().any(|e| *e == ["switch-client", "-c", "/dev/pts/42", "-t", "=next"]), "host switch: {hlog:?}");
+        drop(hlog);
         let log = log.lock().unwrap();
-        // own_client() calls list-clients first; find the switch/select entries.
-        let idx = log.iter().position(|e| e.first().map(|s| s.as_str()) == Some("switch-client")).unwrap();
-        assert_eq!(log[idx], ["switch-client", "-c", "c0", "-t", "=own"]);
         let sel = log.iter().find(|e| e.first().map(|s| s.as_str()) == Some("select-pane")).unwrap();
         assert_eq!(*sel, ["select-pane", "-t", "%12"]);
     }
@@ -3325,12 +3283,15 @@ mod tests {
             assert_eq!(e[5], format!("{}", h));
             assert_eq!(e[6], "-c");
             assert_eq!(e[7], "c0");
+            // the dialog env pairs always apply (here just FORCE_GLYPHS: no nested client or host own yet)
+            assert_eq!(e[8], "-e");
+            assert_eq!(e[9], "FORCE_GLYPHS=plain");
             let mut expect = format!("{} {}", crate::tmux::shell_quote("/bin/true"), crate::tmux::shell_quote("dialog"));
             expect = format!("{} {}", expect, crate::tmux::shell_quote(kind));
             if let Some(n) = name {
                 expect = format!("{} {}", expect, crate::tmux::shell_quote(n));
             }
-            assert_eq!(e.get(8).map(|s| s.as_str()), Some(expect.as_str()), "kind={}", kind);
+            assert_eq!(e.get(10).map(|s| s.as_str()), Some(expect.as_str()), "kind={}", kind);
         }
     }
 
@@ -3348,14 +3309,14 @@ mod tests {
         a.tmux_pane = Some("%10".into());
         a.remote_host = "devbox".into();
         a.host_tmux = Some(host);
-        a.refresh_ui_mode();
+        a.refresh_window();
         assert_eq!(a.host_own.as_deref(), Some("s1"), "a poll asks the host");
         let asked = |l: &Log| l.lock().unwrap().iter().filter(|e| e.first().map(String::as_str) == Some("list-clients")).count();
         assert_eq!(asked(&hlog), 1);
         a.sigusr1(1_000);
         assert_eq!(a.host_own.as_deref(), Some("s2"), "what the sender published");
         assert_eq!(asked(&hlog), 1, "no round trip for a SIGUSR1");
-        a.refresh_ui_mode();
+        a.refresh_window();
         assert_eq!(asked(&hlog), 2, "the next poll asks the host again");
         assert_eq!(a.host_own.as_deref(), Some("s1"));
     }
@@ -3386,8 +3347,7 @@ mod tests {
         let mut a = app_with(tmux);
         a.tmux_pane = Some("%10".into());
         a.host_tmux = Some(host);
-        a.refresh_ui_mode();
-        assert!(a.ui_mode, "non-empty @force_nested enables ui mode");
+        a.refresh_window();
         assert_eq!(a.nested.as_deref(), Some("/dev/pts/42"));
         assert_eq!(a.host_own.as_deref(), Some("s1"), "host own resolved from host list-clients by nested name");
         // publishes @force_session once, on the change, to the ui server
@@ -3401,7 +3361,7 @@ mod tests {
         assert_eq!(setopts.len(), 1);
         assert_eq!(setopts[0], ["set-option", "-w", "-t", "%10", "@force_session", "s1"]);
         // unchanged read -> no new publish
-        a.refresh_ui_mode();
+        a.refresh_window();
         let n2 = log.lock().unwrap().iter().filter(|e| e.first().map(|s| s.as_str()) == Some("set-option")).count();
         assert_eq!(n2, 1);
         // the host handle was asked for its clients
@@ -3418,7 +3378,6 @@ mod tests {
         host.prefix = ["ssh", "-S", "/tmp/x", "h", "tmux", "-L", "force"].iter().map(|s| s.to_string()).collect();
         let mut a = app_with(tmux);
         a.tmux_pane = Some("%10".into());
-        a.ui_mode = true;
         a.nested = Some("/dev/pts/42".into());
         a.host_own = Some("s0".into());
         a.host_tmux = Some(host);
@@ -3447,7 +3406,6 @@ mod tests {
         host.fail_switch = host_fail;
         let mut a = app_with(tmux);
         a.tmux_pane = Some("%10".into());
-        a.ui_mode = true;
         a.nested = Some("/dev/pts/42".into());
         a.host_own = Some("s0".into());
         a.host_tmux = Some(host);
@@ -3481,8 +3439,7 @@ mod tests {
         a.now_ms = NOW;
         a.set_remote(None, "devbox");
         a.host_tmux = Some(host);
-        a.refresh_ui_mode();
-        assert!(a.ui_mode, "a remote window is a ui window while connecting");
+        a.refresh_window();
         assert!(a.nested.is_none());
         assert_eq!(a.display_own(), Some("s0"), "the session it is opening");
         a.activate("s1");
@@ -3498,7 +3455,7 @@ mod tests {
         tmux2.session = Some("s1".into());
         tmux2.nested = Some("/dev/pts/42".into());
         a.tmux = tmux2;
-        a.refresh_ui_mode();
+        a.refresh_window();
         assert_eq!(a.display_own(), Some("s1"));
         assert!(!a.run_pending());
         assert_eq!(switches(&hlog), vec![vec!["switch-client", "-c", "/dev/pts/42", "-t", "=s1"]]);
@@ -3506,14 +3463,39 @@ mod tests {
     }
 
     #[test]
-    fn without_a_remote_an_empty_nested_is_still_classic() {
-        let (mut tmux, _log) = FakeTmux::new();
-        tmux.session = Some("own".into());
+    fn local_window_without_a_client_yet_is_a_ui_window_holding_clicks() {
+        // a local window (empty @force_host, no remote) whose nested client has not reported yet is a ui window all
+        // the same: its host handle is local, and a click is held until the client reports, never sent to the ui server.
+        let (mut tmux, log) = FakeTmux::new();
+        tmux.session = Some("s0".into());       // @force_session: the host own while the client reports
+        tmux.agent = Some("%99".into());
+        let (mut host, hlog) = FakeTmux::new();  // empty @force_host_tmux: the local tmux handle
+        host.clients_ = vec![Client { name: "/dev/pts/42".into(), session: "s0".into(), activity: 5 }];
         let mut a = app_with(tmux);
         a.tmux_pane = Some("%10".into());
-        a.own = Some("own".into());
-        a.refresh_ui_mode();
-        assert!(!a.ui_mode);
+        a.own = Some("ui-sess".into());
+        a.now_ms = NOW;
+        a.host_tmux = Some(host);
+        a.refresh_window();
+        assert!(a.nested.is_none(), "the nested client has not reported");
+        assert!(a.host_tmux.is_some(), "a ui window always has a local host handle");
+        assert_eq!(a.display_own(), Some("s0"), "host own comes from @force_session while connecting");
+        a.activate("s1");
+        assert_eq!(a.display_own(), Some("s1"), "the clicked card is current at once");
+        assert!(!a.run_pending());
+        let switches = |l: &Log| l.lock().unwrap().iter().filter(|e| e.contains(&"switch-client".to_string())).cloned()
+            .collect::<Vec<_>>();
+        assert!(switches(&log).is_empty(), "held: never switched on the ui server");
+        assert!(switches(&hlog).is_empty(), "no client yet: not sent anywhere");
+        // the client reports: the held click goes out to the local host
+        let (mut tmux2, _log2) = FakeTmux::new();
+        tmux2.session = Some("s1".into());
+        tmux2.nested = Some("/dev/pts/42".into());
+        a.tmux = tmux2;
+        a.refresh_window();
+        assert!(!a.run_pending());
+        assert_eq!(switches(&hlog), vec![vec!["switch-client", "-c", "/dev/pts/42", "-t", "=s1"]]);
+        assert!(!a.run_pending(), "sent once");
     }
 
     #[test]
@@ -3559,7 +3541,6 @@ mod tests {
         tmux.clients_.push(Client { name: "c0".into(), session: "ui-sess".into(), activity: 9 });
         let mut a = app_with(tmux);
         a.own = Some("ui-sess".into());
-        a.ui_mode = true;
         a.nested = Some("/dev/pts/42".into());
         a.host_own = Some("s1".into());
         a.set_tier(Tier::Plain);
@@ -3586,7 +3567,6 @@ mod tests {
         let snap = Snapshot { link_hints: vec![], update: None, smoke_failed: None, generated_ms: NOW, latest_version: None, sessions: vec![sess("s0", 0, State::Idle, false, true)], usage: None, limits: vec![] };
         let mut a = app_with(tmux);
         a.tmux_pane = Some("%10".into());
-        a.ui_mode = true;
         a.own = Some("ui-sess".into());
         a.host = "srv".into();
         a.set_now(NOW);
@@ -3634,15 +3614,6 @@ mod tests {
     }
 
     #[test]
-    fn chip_click_no_run_shell_in_classic_mode() {
-        let (mut a, log) = hosts_ui_app();
-        a.ui_mode = false;
-        assert!(!a.chip_at(a.chip_x0(), 28), "no chip in classic mode");
-        a.on_mouse(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), a.chip_x0() as u16, 28);
-        assert!(run_shell_cmds(&log).is_empty(), "classic mode records no run-shell");
-    }
-
-    #[test]
     fn chip_click_opens_hosts_menu_under_a_footer_error() {
         let (mut a, log) = hosts_ui_app();
         a.show_error("switch: boom".into());
@@ -3653,12 +3624,11 @@ mod tests {
     }
 
     // --- menu-hit publish: where the host chip sits (so tmux can open the picker itself) ------
-    fn sidebar_menu_app(classic: bool, error: Option<&str>) -> (App, Log) {
+    fn sidebar_menu_app(error: Option<&str>) -> (App, Log) {
         let (mut tmux, log) = FakeTmux::new();
         tmux.session = Some("@N".into());
         let snap = Snapshot { link_hints: vec![], update: None, smoke_failed: None, generated_ms: NOW, latest_version: None, sessions: vec![sess("s0", 0, State::Idle, false, true)], usage: None, limits: vec![] };
         let mut a = App::new(tmux, PathBuf::from("/nonexistent.json"), "/bin/true".into(), Some("%10".into()), GlyphArg::Fixed(Tier::Plain), 0, 28, 30);
-        a.ui_mode = !classic;
         a.own = Some("ui-sess".into());
         a.host = "srv".into();
         a.set_now(NOW);
@@ -3672,7 +3642,7 @@ mod tests {
 
     #[test]
     fn sidebar_publishes_hosts_menu_hit() {
-        let (mut a, log) = sidebar_menu_app(false, None);
+        let (mut a, log) = sidebar_menu_app(None);
         let _ = a.build_grid_at(NOW);
         // chip conditions and width match chip_at/chip_width at w=28,h=30
         assert!(a.host_chip_on() && a.footer_text().is_none(), "chip is shown");
@@ -3704,18 +3674,8 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_publishes_none_in_classic_mode() {
-        let (mut a, log) = sidebar_menu_app(true, None);
-        let _ = a.build_grid_at(NOW);
-        let log = log.lock().unwrap();
-        let menus: Vec<Vec<String>> = log.iter().filter(|e| e.first().map(|s| s.as_str()) == Some("set-option")).cloned().collect();
-        assert_eq!(menus.len(), 1);
-        assert_eq!(menus[0][5], "", "classic mode publishes no kind");
-    }
-
-    #[test]
     fn sidebar_publishes_hosts_when_footer_error_shown() {
-        let (mut a, log) = sidebar_menu_app(false, Some("switch: boom"));
+        let (mut a, log) = sidebar_menu_app(Some("switch: boom"));
         assert!(a.footer_text().is_some());
         let _ = a.build_grid_at(NOW);
         let log = log.lock().unwrap();
@@ -3917,6 +3877,7 @@ mod tests {
         a.set_now(NOW);
         a.update_from_snapshot(Some(Snapshot { link_hints: vec![], update: None, smoke_failed: None, generated_ms: NOW, latest_version: None, sessions: vec![s], usage: None, limits: vec![] }), NOW);
         a.own = Some("s0".into());
+        a.host_own = Some("s0".into());
         a.set_anims(AnimMode::Off);
         let g = a.build_grid();
         // final state on the very first frame: full card bg + edge
@@ -4046,6 +4007,7 @@ mod tests {
         a.set_now(NOW);
         a.update_from_snapshot(Some(idle_snap(&["s0", "s1"])), NOW);
         a.own = Some("s1".into());
+        a.host_own = Some("s1".into());
         a.seen_viewed = true;
         a.current_fade_start = Some(NOW as f64);
         // frame 0 @ 0ms: own card at 1/3 blend (bg, edge, name all blended together)
@@ -4134,6 +4096,7 @@ mod tests {
             usage: None, limits: vec![],
         }), NOW);
         a.own = Some("s0".into());
+        a.host_own = Some("s0".into());
         // hidden (own session not viewed, nothing armed): no frame deadline.
         assert!(!a.viewed(), "s0 not viewed");
         assert_eq!(a.next_frame_ms(), None, "hidden -> no frame deadline");
@@ -4187,6 +4150,7 @@ mod tests {
         };
         let mut a = app_with(tmux);
         a.own = Some("s9".into());
+        a.host_own = Some("s9".into());
         a.on_resize(28, 26);
         a.set_now(NOW);
         a.update_from_snapshot(Some(snap), NOW);
@@ -4299,6 +4263,7 @@ mod tests {
     fn rail_rows_current_needs_working() {
         let mut a = rail_app(30);
         a.own = Some("mine".into());
+        a.host_own = Some("mine".into());
         // rows: 0 brand, 1 underline, 2..=4 sessions
         let mine = row_of(&mut a, 2);
         assert_eq!(mine[0].ch, '▍', "edge");
@@ -4377,12 +4342,13 @@ mod tests {
         a.on_resize(28, 40);
         a.set_now(NOW);
         a.own = Some(own.into());
+        a.host_own = Some(own.into());
         a.update_from_snapshot(Some(snap), NOW);
         a.seen_viewed = true;
         a
     }
 
-    fn chuck_row(a: &App, g: &Grid) -> usize {
+    fn chuck_row(_a: &App, g: &Grid) -> usize {
         (0..g.h).find(|&y| row_text(g, y).contains("ask chuck")).expect("Chuck's row")
     }
 
@@ -4568,6 +4534,7 @@ mod tests {
     fn own_card_kept_in_view_between_the_more_rows() {
         let mut a = many_app(10, BRAND_H + 15, None);
         a.own = Some("s8".into());
+        a.host_own = Some("s8".into());
         let g = a.build_grid_at(NOW);
         assert!(a.offset > 0);
         let rows: Vec<String> = (BRAND_H + 1..BRAND_H + 1 + a.view_h).map(|y| row_text(&g, y)).collect();

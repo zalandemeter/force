@@ -88,7 +88,7 @@ def fakes(monkeypatch, tmp_path):
     }
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    (tmp_path / "settings.json").write_text(json.dumps({"layout": "classic", "sharing": True}))
+    (tmp_path / "settings.json").write_text(json.dumps({"sharing": True}))
     fake = FakeTmux()
     cockpit = cli.make_cockpit()
     cockpit.tmux = fake

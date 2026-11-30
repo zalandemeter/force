@@ -51,63 +51,6 @@ def test_healthy_setup_has_no_problems(env):
     assert doctor.check(cockpit, systemd=False) == []
 
 
-def test_missing_header_detected_and_repaired(env):
-    cockpit = _healthy(env)
-    header = next(p for p in cockpit.tmux.panes() if p.role == "header")
-    cockpit.tmux.run("kill-pane", "-t", header.pane_id)
-    claude_before = cockpit.agent_pane("portal").pid
-
-    probs = doctor.check(cockpit, systemd=False)
-    assert "header-missing" in _codes(probs)
-
-    lines = doctor.repair(cockpit, probs)
-    assert any("header-missing" in l for l in lines)
-    assert doctor.check(cockpit, systemd=False) == []
-    assert cockpit.agent_pane("portal").pid == claude_before
-
-
-def test_duplicate_sidebar_detected_and_repaired(env):
-    cockpit = _healthy(env)
-    claude = cockpit.agent_pane("portal")
-    cockpit.tmux.run("split-window", "-h", "-b", "-l", "10", "-t", claude.pane_id,
-                 "sleep 100", ";", "set-option", "-p", "@force_role", "sidebar")
-    claude_before = cockpit.agent_pane("portal").pid
-
-    probs = doctor.check(cockpit, systemd=False)
-    assert "sidebar-dup" in _codes(probs)
-
-    doctor.repair(cockpit, probs)
-    assert doctor.check(cockpit, systemd=False) == []
-    assert cockpit.agent_pane("portal").pid == claude_before
-
-
-def test_sidebar_in_stash_while_not_hidden_repaired(env):
-    cockpit = _healthy(env)
-    sb = next(p for p in cockpit.tmux.panes() if p.role == "sidebar")
-    cockpit.tmux.run("break-pane", "-d", "-s", sb.pane_id, "-t", "=portal:", "-n", "force-stash")
-    claude_before = cockpit.agent_pane("portal").pid
-
-    probs = doctor.check(cockpit, systemd=False)
-    assert "sidebar-placement" in _codes(probs)
-
-    doctor.repair(cockpit, probs)
-    assert doctor.check(cockpit, systemd=False) == []
-    assert cockpit.agent_pane("portal").pid == claude_before
-
-
-def test_sidebar_in_claude_window_while_hidden_repaired(env):
-    cockpit = _healthy(env)
-    cockpit.tmux.set_option("@force_sidebar_hidden", "1")
-    claude_before = cockpit.agent_pane("portal").pid
-
-    probs = doctor.check(cockpit, systemd=False)
-    assert "sidebar-placement" in _codes(probs)
-
-    doctor.repair(cockpit, probs)
-    assert doctor.check(cockpit, systemd=False) == []
-    assert cockpit.agent_pane("portal").pid == claude_before
-
-
 def test_stray_window_detected_and_repaired(env):
     cockpit = _healthy(env)
     cockpit.tmux.run("new-window", "-d", "-t", "=portal:", "-n", "junk")
@@ -152,19 +95,6 @@ def test_no_session_detected_and_repaired(env):
     assert doctor.check(cockpit, systemd=False) == []
 
 
-def test_no_agent_detected_and_repaired(env):
-    cockpit = _healthy(env)
-    agent = cockpit.agent_pane("portal")
-    cockpit.tmux.run("kill-pane", "-t", agent.pane_id)
-
-    probs = doctor.check(cockpit, systemd=False)
-    assert "no-agent" in _codes(probs)
-
-    doctor.repair(cockpit, probs)
-    assert cockpit.agent_pane("portal") is not None
-    assert doctor.check(cockpit, systemd=False) == []
-
-
 def test_orphan_session_reported_but_untouched(env):
     cockpit = _healthy(env)
     cockpit.tmux.run("new-session", "-d", "-s", "junkbox", "sleep 1000")
@@ -188,14 +118,14 @@ def test_run_doctor_healthy_returns_zero(env):
 
 def test_run_doctor_unfixed_problem_returns_one(env):
     cockpit = _healthy(env)
-    cockpit.tmux.set_option("@force_sidebar_hidden", "1")     # placement problem
+    cockpit.tmux.run("new-session", "-d", "-s", "junkbox", "sleep 1000")   # an unfixable orphan
     lines = []
     assert doctor.run_doctor(cockpit, out=lines.append, systemd=False) == 1
 
 
 def test_run_doctor_fix_returns_zero_and_prints_fixed(env):
     cockpit = _healthy(env)
-    cockpit.tmux.set_option("@force_sidebar_hidden", "1")
+    cockpit.tmux.run("new-window", "-d", "-t", "=portal:", "-n", "junk")
     lines = []
     assert doctor.run_doctor(cockpit, fix=True, out=lines.append, systemd=False) == 0
     assert any(l.startswith("✓ ") for l in lines)

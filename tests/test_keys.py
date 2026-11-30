@@ -68,11 +68,9 @@ def test_update_menu_item_opens_the_card():
     from force import menus
     item = next(it for it in menus.ITEMS if it and it[2] == "update")
     assert (item[0], item[1]) == ("U", "Update Force…")
-    assert "update --ui" in menus.classic()[1]["update"]
     split = menus.split()[1]["update"]
     assert "update --ui" in split and "FORCE_HOST" in split
-    for f in ("menu-classic.tmux", "menu-split.tmux"):
-        assert "update --ui" in (ROOT / "share" / f).read_text()
+    assert "update --ui" in (ROOT / "share" / "menu-split.tmux").read_text()
 
 
 def test_menu_items_never_take_arrows_and_have_unique_keys():
@@ -80,9 +78,8 @@ def test_menu_items_never_take_arrows_and_have_unique_keys():
     keys = [it[0] for it in menus.ITEMS if it]
     assert len(keys) == len(set(keys))
     assert not {"Up", "Down", "Left", "Right", "Enter", "Escape"} & set(keys)
-    for mode in ("classic", "split"):
-        _, cmds = getattr(menus, mode)()
-        assert {it[2] for it in menus.ITEMS if it} <= set(cmds), mode
+    _, cmds = menus.split()
+    assert {it[2] for it in menus.ITEMS if it} <= set(cmds)
 
 
 def test_no_prefix_and_alt_page_keys_switch():
@@ -90,31 +87,30 @@ def test_no_prefix_and_alt_page_keys_switch():
         conf = (ROOT / "share" / f).read_text()
         assert "set -g prefix None" in conf and "set -g prefix2 None" in conf, f
         assert not re.search(r"^bind (?!-n |-T )", conf, re.M), f"{f}: a prefix binding is left"
-        assert re.search(r"^bind -n C-Space source-file -F .*menu-", conf, re.M), f
         assert re.search(r"^bind -n M-NPage ", conf, re.M) and re.search(r"^bind -n M-PPage ", conf, re.M), f
+    # the Force menu key lives in the ui server only (SPEC §39: split is the only layout)
+    ui = (ROOT / "share" / "tmux-ui.conf").read_text()
+    host = (ROOT / "share" / "tmux.conf").read_text()
+    assert re.search(r"^bind -n C-Space source-file -F .*menu-", ui, re.M)
+    assert not re.search(r"^bind -n C-Space |^bind -n 'C-\\\\'", host, re.M)
 
 
 def test_help_fits_its_popup():
     lines = (ROOT / "share" / "help.ansi").read_text().rstrip("\n").split("\n")
     plain = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in lines]
     heights = set()
-    for f in ("menu-classic.tmux", "menu-split.tmux"):
-        for w, h in re.findall(r"-w (\d+) -h (\d+) [\\\"']*[^\s]*show-help\.sh", (ROOT / "share" / f).read_text()):
-            assert max(len(p) for p in plain) <= int(w) - 2, f
-            heights.add(int(h))
+    f = "menu-split.tmux"
+    for w, h in re.findall(r"-w (\d+) -h (\d+) [\\\"']*[^\s]*show-help\.sh", (ROOT / "share" / f).read_text()):
+        assert max(len(p) for p in plain) <= int(w) - 2, f
+        heights.add(int(h))
     assert len(heights) == 1 and len(lines) <= heights.pop() - 2
-
-
-def test_classic_layout_explains_the_host_picker():
-    from force import menus
-    assert "force ui split" in menus.classic()[1]["host"]
 
 
 def test_menus_stay_open_after_a_click():
     """Menus opened by a click (controls button, host chip) stay open when the button is released (-O): a click
     toggles them and their items are clicked, not dragged to."""
     calls = []
-    for f in ("share/tmux.conf", "share/tmux-ui.conf", "share/menu-classic.tmux", "share/menu-split.tmux", "force/cli.py"):
+    for f in ("share/tmux.conf", "share/tmux-ui.conf", "share/menu-split.tmux", "force/cli.py"):
         for line in (ROOT / f).read_text().splitlines():
             if "display-menu" in line and not line.lstrip().startswith("#"):
                 calls.append((f, line))

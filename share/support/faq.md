@@ -48,7 +48,6 @@
 - **Icons look wrong** (boxes or question marks): the terminal lacks the Nerd Font symbols. `force fonts`
   installs Symbols Nerd Font Mono; terminals that cannot use it get the plain tier (`force settings set icons
   off`).
-- **Layouts:** split (default; sidebar and header drawn per terminal) or classic (one tmux): `force ui split|classic`.
 - **Phone:** over ssh at phone width the sidebar becomes the whole screen.
 
 ## Known limits

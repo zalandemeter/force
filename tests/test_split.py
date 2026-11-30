@@ -21,9 +21,7 @@ def wait_for(cond, timeout=10.0):
 
 
 def split_cockpit(env):
-    cockpit = env.make_cockpit()
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
-    return cockpit
+    return env.make_cockpit()
 
 
 def add(cockpit, name):
@@ -43,12 +41,18 @@ def test_split_create_is_bare(env):
     assert roles(cockpit.tmux, "s1") == ["agent"]
 
 
-def test_daemon_strips_classic_panes_in_split_mode(env):
-    cockpit = env.make_cockpit()                    # classic: sidebar + header + agent
+def test_daemon_strips_leftover_classic_panes(env):
+    """The daemon's layout step (the migration for an old classic install, SPEC §39) removes any leftover
+    sidebar/header panes and force-stash windows from the host sessions."""
+    cockpit = env.make_cockpit()
     add(cockpit, "s1")
+    agent = cockpit.agent_pane("s1")
+    cockpit.tmux.run("split-window", "-h", "-b", "-f", "-l", str(cockpit.cfg.sidebar_width), "-t", agent.pane_id,
+                    "-c", "/tmp", cockpit.sidebar_command(), ";", "set-option", "-p", "@force_role", "sidebar")
+    cockpit.tmux.run("split-window", "-v", "-b", "-l", "2", "-t", agent.pane_id, "-c", "/tmp",
+                    cockpit.header_command(), ";", "set-option", "-p", "@force_role", "header")
     assert roles(cockpit.tmux, "s1") == ["agent", "header", "sidebar"]
     cockpit.tmux.run("new-window", "-d", "-t", "=s1:", "-n", "force-stash", "sleep 100")
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
     d = Daemon(cockpit)
     d.tick()
     assert roles(cockpit.tmux, "s1") == ["agent"]
@@ -82,21 +86,6 @@ def test_build_ui_session_without_sidebar(env):
     cockpit.ui_tmux.run("start-server", ";", "set", "-g", "exit-empty", "off", ";", "set", "-g", "@force_sidebar", "off")
     name = cli.build_ui_session(cockpit, "s1", "ui-nosb", 120, 30)
     assert sorted(p.role for p in cockpit.ui_tmux.panes() if p.session == name) == ["agent", "header"]
-
-
-def test_ui_command_sets_and_reports_the_mode(env, capsys):
-    import json as _json
-    cockpit = env.make_cockpit()
-    cfg = cockpit.paths.config_file
-    cfg.write_text('{"layout": "classic", "animations": "subtle"}')
-    assert cli.ui_command(cockpit, "split") == 0
-    assert _json.loads(cfg.read_text()) == {"layout": "split", "animations": "subtle"}
-    assert cli.ui_command(cockpit, None) == 0           # reports the loaded config (classic here)
-    # back to classic: a running ui server is ended (its nested views would show the host sidebars again)
-    cockpit.ui_tmux.run("new-session", "-d", "-s", "x", "sleep 100")
-    assert cli.ui_command(cockpit, "classic") == 0
-    assert not cockpit.ui_tmux.server_running()
-    assert _json.loads(cfg.read_text())["layout"] == "classic"
 
 
 def test_inside_cockpit_recognises_the_ui_socket(env, monkeypatch):
@@ -250,15 +239,12 @@ def test_ui_host_keeps_the_terminal_s_text_colour(env, monkeypatch):
     assert built == [True, False]
 
 
-def test_daemon_host_forces_no_text_colour_in_split_mode(env):
-    """Split mode: the host server leaves default-coloured text default, so it reaches the ui windows (which
-    decide per terminal); classic keeps tmux.conf's text colour, its clients being the terminals themselves."""
+def test_daemon_host_forces_no_text_colour(env):
+    """The host server leaves default-coloured text default, so it reaches the ui windows, which decide per
+    terminal (SPEC §45)."""
     cockpit = split_cockpit(env)
     add(cockpit, "s1")
     d = Daemon(cockpit)
     d.tick()
     gv = lambda k: cockpit.tmux.run("show", "-gv", k)
     assert gv("window-style") == "bg=#262626" and gv("window-active-style") == "bg=#262626"
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="classic")
-    d.tick()
-    assert gv("window-style") == "fg=#d0d0d0,bg=#262626" and gv("window-active-style") == "fg=#d0d0d0,bg=#262626"

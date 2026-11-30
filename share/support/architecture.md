@@ -21,7 +21,6 @@ force daemon (systemd unit force.service; without systemd started by `force`):
 force-link daemon (systemd unit force-link.service or launchd agent, with the directLink setting on; without a service
    manager started by `force` and the daemon): the direct link to the remotes over QUIC (UDP linkPort);
    `force-link exec HOST` takes it when it is up, ssh otherwise (SPEC §56.2)
-classic layout: no ui server; sidebar and header panes live next to the agent pane on the host server
 ```
 
 ## Where state lives

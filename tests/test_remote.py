@@ -1,5 +1,4 @@
 """Remote hosts (SPEC §40): force watch, the watchers, forwarding, remotes file, a ui window for a remote."""
-import dataclasses
 import io
 import json
 import os
@@ -40,7 +39,7 @@ def test_watch_emits_hello_then_snapshots(env):
     paths.snapshot.parent.mkdir(parents=True, exist_ok=True)
     paths.snapshot.write_text(json.dumps({"generated_ms": 1, "sessions": [{"name": "s1"}]}))
     out = Lines(2)
-    assert remote.watch(paths, "rel-1", "split", interval=0.01, out=out) == 0
+    assert remote.watch(paths, "rel-1", interval=0.01, out=out) == 0
     hello, snap = [json.loads(l) for l in out.getvalue().splitlines()]
     assert hello["hello"]["proto"] == remote.PROTO and hello["hello"]["version"] == "rel-1"
     assert hello["hello"]["ui"] == "split"
@@ -58,7 +57,7 @@ def test_watch_sends_again_on_change(env):
         time.sleep(0.2)
         paths.snapshot.write_text(json.dumps({"generated_ms": 2, "sessions": [{"name": "x"}]}))
     threading.Thread(target=change, daemon=True).start()
-    remote.watch(paths, None, "classic", interval=0.02, heartbeat=60, out=out)
+    remote.watch(paths, None, interval=0.02, heartbeat=60, out=out)
     lines = [json.loads(l) for l in out.getvalue().splitlines()]
     assert lines[2]["snapshot"]["generated_ms"] == 2
 
@@ -241,6 +240,8 @@ def test_remote_command_add_list_remove(env, monkeypatch, capsys):
 
 
 def test_remote_add_switches_a_classic_remote_to_split(env, monkeypatch, capsys):
+    """Adding a remote still probes `force ui` on it and, when it answers not split, runs `force ui split`
+    there (converts an older classic install, SPEC §39/§40)."""
     cockpit = env.make_cockpit()
     runs = []
 
@@ -252,13 +253,10 @@ def test_remote_add_switches_a_classic_remote_to_split(env, monkeypatch, capsys)
     assert any(a[-1].endswith("force ui split") for a in runs)
     out = capsys.readouterr().out
     assert "b switched to split mode" in out
-    assert "this machine switched to split mode" in out and "split" in json.loads(cockpit.paths.config_file.read_text())["layout"]
-    assert cli.ui_command(cockpit, "classic") == 1                # not while remotes exist
 
 
 def test_ui_session_for_a_remote(env):
     cockpit = env.make_cockpit()
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
     r = remote.Remote("devbox", "devbox")
     name = cli.build_ui_session(cockpit, "portal", "ui-r", 120, 30, r)
     ui = cockpit.ui_tmux
@@ -291,7 +289,6 @@ def test_default_remote_and_target(env):
 
 def test_ui_host_refuses_an_offline_remote(env):
     cockpit = env.make_cockpit()
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
     remote.save(cockpit.paths, [remote.Remote("n", "n")])
     remote.write_status(cockpit.paths, "n", "offline", "connection ended")
     cockpit.ui_tmux.run("new-session", "-d", "-s", "ui-x", "sleep 100")
@@ -303,16 +300,11 @@ def test_ui_host_refuses_an_offline_remote(env):
 
 def test_ui_host_local_without_sessions_starts_a_shell(env, monkeypatch):
     cockpit = env.make_cockpit()
-    cockpit.ui_tmux.run("new-session", "-d", "-s", "ui-c", "sleep 100")
-    win = cockpit.ui_tmux.run("display", "-p", "-t", "=ui-c:", "#{window_id}")
-    assert cli.ui_host_command(cockpit, "local", win) == 0      # classic here: a note, no session made
-    assert cli.registry.load(cockpit.paths.registry).live() == []
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
     monkeypatch.setattr(cli, "_start_host", lambda c: c.tmux.run("start-server", ";", "set", "-g", "exit-empty", "off") or True)
     cockpit.ui_tmux.run("new-session", "-d", "-s", "ui-y", "sleep 100")
     win = cockpit.ui_tmux.run("display", "-p", "-t", "=ui-y:", "#{window_id}")
     built = []
-    monkeypatch.setattr(cli, "build_ui_session", 
+    monkeypatch.setattr(cli, "build_ui_session",
                         lambda c, target, name, *a: built.append(target) or c.ui_tmux.run("new-session", "-d", "-s", name, "sleep 100")
                         or c.ui_tmux.run("kill-session", "-t", "=ui-y"))   # as destroy-unattached does on the move
     ui, real, notes = cockpit.ui_tmux, cockpit.ui_tmux.run, []
@@ -382,7 +374,7 @@ def test_watch_ends_when_the_release_changes(env):
         os.unlink(paths.home / "app")
         os.symlink(rel / "r2", paths.home / "app")
     threading.Thread(target=upgrade, daemon=True).start()
-    assert remote.watch(paths, "r1", "split", interval=0.02, out=out) == 0
+    assert remote.watch(paths, "r1", interval=0.02, out=out) == 0
     assert json.loads(out.getvalue().splitlines()[0])["hello"]["version"] == "r1"
 
 
@@ -467,7 +459,6 @@ def test_remote_shell_starts_a_shell_session_there(env, monkeypatch):
 
 def test_ui_host_on_an_empty_remote_starts_a_shell_there(env, monkeypatch):
     cockpit = env.make_cockpit()
-    cockpit.cfg = dataclasses.replace(cockpit.cfg, ui="split")
     remote.save(cockpit.paths, [remote.Remote("n", "n")])
     remote.write_status(cockpit.paths, "n", "connected", "N")
     d = remote.remote_dir(cockpit.paths, "n")
@@ -550,7 +541,7 @@ def test_watch_peer_marks_streams_and_unmarks(env):
     paths = env.paths
     messages.queue(paths, "lap", {"to": "s", "text": "hi", "from": "a@h", "at": time.time()})
     out = Lines(2)                                     # hello, then the single prompt line -> stop
-    remote.watch(paths, None, "split", interval=0.02, out=out, inp=io.StringIO('{"peer": "lap"}\n'))
+    remote.watch(paths, None, interval=0.02, out=out, inp=io.StringIO('{"peer": "lap"}\n'))
     lines = [json.loads(l) for l in out.getvalue().splitlines()]
     assert lines[1] == {"prompt": {"to": "s", "text": "hi", "from": "a@h", "at": lines[1]["prompt"]["at"]}}
     assert not list((paths.state / "outbox" / "lap").iterdir())     # the item was drained and deleted
