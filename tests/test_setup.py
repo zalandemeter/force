@@ -359,11 +359,11 @@ def test_prune_keeps_five_plus_live(tmp_path):
     live = releases / "force-9.0.0"
     live.mkdir()
     others = []
-    for v in ("9.0.1", "9.0.2", "9.0.3", "9.0.4", "9.0.5", "9.0.6"):
+    for i, v in enumerate(("9.0.1", "9.0.2", "9.0.3", "9.0.4", "9.0.5", "9.0.6")):
         d = releases / f"force-{v}"
         d.mkdir()
+        os.utime(d, (1_000_000 + i, 1_000_000 + i))   # distinct mtimes: dirs made in one clock tick tie
         others.append(d)
-    time.sleep(0.01)
     # newest 5 by mtime: the last five created
     S.prune(data, live)
     remaining = sorted(p.name for p in releases.iterdir())
