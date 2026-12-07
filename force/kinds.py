@@ -150,11 +150,6 @@ class OpenCode(Kind):
 
     def exec_argv(self, cockpit, entry):
         from . import registry
-        port = opencode_mod.free_port()        # a fresh API port per start, for the daemon's status reads
-        with registry.locked(cockpit.paths.home) as reg:
-            e = reg.get(entry.name)
-            if e is not None:
-                e.extra["oc_port"] = port
         binary = opencode_mod.installed()
         if binary is None:
             raise RuntimeError("OpenCode is not installed"
@@ -165,14 +160,43 @@ class OpenCode(Kind):
         if entry.extra.get("role") == "support":       # Chuck (SPEC §50): his folder's opencode.json and AGENTS.md
             from . import support
             support.prepare_dir(cockpit.paths, cockpit.cfg.support_model or "")
+        port = opencode_mod.free_port()        # a fresh API port per start, for the daemon's status reads
+        major = opencode_mod.major_version(binary)
+        if major is not None and major >= 2:
+            # OpenCode 2: the TUI talks to a server (`opencode serve`); a session without oc_session gets a fresh
+            # id stored first, since `--session` creates a session that does not exist yet (SPEC §36)
+            session = entry.extra.get("oc_session")
+            with registry.locked(cockpit.paths.home) as reg:
+                e = reg.get(entry.name)
+                if e is not None:
+                    e.extra["oc_port"] = port
+                    if not session:
+                        session = opencode_mod.new_session_id()
+                    e.extra["oc_session"] = session
+            password = opencode_mod.server_password(cockpit.paths.home, port)
+            server = opencode_mod.start_server(binary, port, entry.cwd, env, password)
+            env["OPENCODE_SERVER_PASSWORD"] = password
+            return opencode_mod.argv2(port, session, entry.cwd, binary, server.pid), env
+        # OpenCode 1: the TUI itself serves the API
+        with registry.locked(cockpit.paths.home) as reg:
+            e = reg.get(entry.name)
+            if e is not None:
+                e.extra["oc_port"] = port
         return opencode_mod.argv(port, entry.extra.get("oc_session"), entry.cwd, binary), env
 
     def read(self, d, entry, pane):
         name = entry.name
         if pane is None or pane.dead or not pane.pid:
             return Reading(meta=d._oc_meta.get(name))
-        status, meta = opencode_mod.read_status(entry.extra.get("oc_port"), pane.pid,
-                                                entry.extra.get("oc_session"), pane.started_ms)
+        password = None
+        port = entry.extra.get("oc_port")
+        if port is not None:
+            try:
+                password = opencode_mod.server_password(d.paths.home, int(port))
+            except (OSError, ValueError):
+                password = None
+        status, meta = opencode_mod.read_status(port, pane.pid,
+                                                entry.extra.get("oc_session"), pane.started_ms, password)
         now = d.clock()
         if status is not None:
             d._oc_last[name] = (status, meta, now)
@@ -225,7 +249,12 @@ class OpenCode(Kind):
         st = reading.status
         if not sid or not port or st is None or st.status != "idle":
             return None
-        return opencode_mod.first_message(port, sid)
+        password = None
+        try:
+            password = opencode_mod.server_password(paths.home, int(port))
+        except (OSError, ValueError):
+            password = None
+        return opencode_mod.first_message(port, sid, 12, password)
 
 
 # --- Shell ------------------------------------------------------------------------------------------------

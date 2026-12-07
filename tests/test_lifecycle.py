@@ -493,6 +493,7 @@ def test_move_opencode_rehomes_the_session(env, tmp_path, monkeypatch):
     log = tmp_path / "oc.log"
     fake = tmp_path / "opencode"
     fake.write_text(f"""#!/bin/sh
+if [ "$1" = --version ]; then echo "1.18.32"; exit 0; fi
 echo "$1 $2 $(pwd)" >> {log}
 if [ "$1" = export ]; then echo '{{"info": {{"id": "'$2'"}}, "messages": []}}'; exit 0; fi
 if [ "$1" = import ]; then [ -f "$2" ] || exit 3; grep -q ses_1 "$2" || exit 4; exit ${{FAKE_IMPORT_RC:-0}}; fi
