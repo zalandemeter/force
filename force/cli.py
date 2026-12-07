@@ -1698,7 +1698,14 @@ def _upgrade_reason(cockpit: Cockpit, name: str) -> str | None:
         # OpenCode: restart onto the installed binary when it is newer than the running TUI (SPEC §36)
         if pane is None or pane.pid is None:
             return "not running"
-        st, meta = opencode.read_status(entry.extra.get("oc_port"), pane.pid, entry.extra.get("oc_session"))
+        password = None
+        port = entry.extra.get("oc_port")
+        if port is not None:
+            try:
+                password = opencode.server_password(cockpit.paths.home, int(port))
+            except (OSError, ValueError):
+                password = None
+        st, meta = opencode.read_status(port, pane.pid, entry.extra.get("oc_session"), password=password)
         latest = opencode.installed_version()
         if st is None or meta is None or meta.version is None or latest is None:
             return "version unknown"

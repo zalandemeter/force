@@ -385,7 +385,7 @@ a folder (the Move popup: `f` in the Force menu; it always passes an absolute pa
 | Kind | What a move does |
 |---|---|
 | Claude | the transcript and its sibling dir move to the new folder's project directory (the session is stopped first), so Claude's own `/resume` picker there lists it; `--resume <id>` then runs in its own project. Auto memory is per folder, so the first move pins `extra.memory_dir` to the memory the session used so far (next to its transcript) and `run` passes it as `autoMemoryDirectory` in `--settings`; later moves keep it. Skipped when the user's settings already set `autoMemoryDirectory`. The memory is not moved: the old folder's other sessions share it. (Without the move, a never-used session's metadata-only transcript fails `--resume` from another folder with "No conversation found", and `--session-id` says "already in use".) |
-| OpenCode | it finds a session only in the project of the folder it runs in: stop it, `opencode export <id>` in the old folder, `opencode import <file>` in the new one (same id; project and directory updated), restart. A failure restarts it in the old folder. |
+| OpenCode | it finds a session only in the project of the folder it runs in: stop it, `opencode export <id>` in the old folder, `opencode import <file>` in the new one (OpenCode 2: no export; a short-lived `opencode serve` of its own and `POST /api/session/<id>/move {"directory": new}`) (same id; project and directory updated), restart. A failure restarts it in the old folder. |
 | Shell | a fresh shell in DIR (the popup warns: what ran in the old shell ends). |
 
 A busy session (working / needs you) gets `extra.pending_move`; the daemon moves it once idle and its card
@@ -890,16 +890,34 @@ only optional extra is `force fonts`, which installs the icon font. See §41 and
 - Offered only where installed: `force kinds [--json]` lists claude (Claude Code installed), opencode
   (`opencode` on PATH) and shell; the New dialog shows those chips (Claude / OpenCode / Shell, ←/→ or
   Ctrl+T), `force new NAME --kind opencode` refuses when OpenCode is missing.
-- Pane: `force run` stage 2 picks a free 127.0.0.1 port (never 8000/8080/8787), stores it as `oc_port` and
-  execs `opencode --port P --hostname 127.0.0.1 [--session <oc_session>] <cwd>`; a restart resumes the
-  session on a new port.
-- State from the TUI's own HTTP API (force/opencode.py, ~3 GETs per tick, 0.4 s timeout):
+- Two generations of OpenCode, told apart by the major version of `opencode --version` ("1.18.32",
+  "opencode v2.4.5"). Nothing depends on the model or provider OpenCode is set up with.
+- Pane, OpenCode 1: `force run` stage 2 picks a free 127.0.0.1 port (never 8000/8080/8787), stores it as
+  `oc_port` and execs `opencode --port P --hostname 127.0.0.1 [--session <oc_session>] <cwd>`; a restart
+  resumes the session on a new port.
+- Pane, OpenCode 2 (the TUI has no `--port`; it talks to a server): stage 2 picks the port the same way and,
+  for a session without `oc_session`, a fresh id (`ses_` + 26 random letters and digits) that it stores
+  first, since `--session` creates a session that does not exist yet. It starts the session's own server,
+  `opencode serve --port P --hostname 127.0.0.1` in `<cwd>`, as a child of the pane process, waits up to
+  15 s for its `/api/info`, then execs `sh -c` running `opencode --server http://127.0.0.1:P --session
+  <oc_session> <cwd>` and, when the TUI exits, stopping the server and exiting with the TUI's status. The
+  server asks for a password (HTTP basic auth, user `opencode`): `OPENCODE_SERVER_PASSWORD` for both
+  processes, derived per port as HMAC-SHA256(key, port) from a random key in `<home>/opencode-server.key`
+  (mode 0600, made on first use), so the registry (readable by the group) holds no secret and the daemon
+  derives the same password.
+- State from the TUI's own HTTP API (force/opencode.py, ~3 GETs per tick, 0.4 s timeout, every request
+  with the basic auth above). OpenCode 2, when `/api/session/active` answers `{"data": {...}}`: a session
+  in it → WORKING; a non-empty `data` in `/api/session/<id>/permission` → NEEDS_YOU, in
+  `/api/session/<id>/form` → NEEDS_YOU "asks you a question"; model, variant, agent, title and
+  time.updated from `/api/session/<id>`; before the first message the model from `/api/model/default`;
+  the version from `/api/info`; the newest message from `/api/session/<id>/message?limit=1` (newest
+  first, `content` parts, tool parts named by `name`). OpenCode 1:
   `/session/status` busy|retry → WORKING; a pending permission or question for the session → NEEDS_YOU
   ("asks you a question" for questions), read from the TUI's `/permission` and `/question` lists and the newer
   `/api/permission/request` / `/api/question/request`; else idle (YOUR_TURN after a turn,
   STALE by `/session/<id>` time.updated). No answer → STARTING within the grace, then DOWN. The API is
-  per TUI process, so a busy session there is the pane's own (the daemon follows it into `oc_session`,
-  also when the user switches sessions in the TUI).
+  per TUI process (per pane's server in OpenCode 2), so a busy session there is the pane's own (the daemon
+  follows it into `oc_session`, also when the user switches sessions in the TUI).
 - Cards use the same slots as Claude's: line 3 = model label · effort, where the model
   label is the id without provider, dashes as spaces ("deepseek v4 flash"; before the first message the
   configured default from `/config`) and effort is the model variant unless "default"; the mode badge slot
@@ -907,10 +925,10 @@ only optional extra is `force fonts`, which installs the icon font. See §41 and
   `┃  Build ·…`, every 2 s like Claude's mode line) and else from the last message;
   a kind mark in the state-icon column of line 3 tells the kinds apart (✻ coral for Claude Code, ▣ grey for OpenCode).
 - Activity while busy, Claude's phrases from the running part of `/session/<id>/message?limit=1`: bash →
-  running a command, read → reading <file>, edit/write/patch → editing <file>, grep/glob/list →
+  running a command (OpenCode 2: shell), read → reading <file>, edit/write/patch → editing <file>, grep/glob/list →
   searching files, task → delegating, webfetch → browsing the web, todo → planning, reasoning →
   thinking, text → writing a reply.
-- Versions: the running TUI's from `/global/health`, the installed binary's from `opencode --version`
+- Versions: the running TUI's from `/global/health` (OpenCode 2: `/api/info`), the installed binary's from `opencode --version`
   (cached 60 s); differing → the card's outdated marker, and the upgrade step (and `force upgrade`)
   restarts an idle (since `time.updated`, or the pane start for a session with no messages yet),
   unviewed session onto it like a Claude upgrade.
@@ -939,7 +957,7 @@ daemon on a separate tmux server (`forcetest-smoke-<pid>`) with its own registry
 | Check | Claude Code | OpenCode |
 |---|---|---|
 | start | card idle (answers "trust this folder?" for its work folders, card must say needs you meanwhile) | card idle |
-| turn | PONG prompt: working, then your turn; the reply is in the transcript | same; the daemon learns the session id; reply via `opencode export` |
+| turn | PONG prompt: working, then your turn; the reply is in the transcript | same; the daemon learns the session id; reply via `opencode export` (OpenCode 2: `opencode session export`) |
 | needs you | a `touch` the work folder's settings make ask for (`permissions.ask`): needs you, Esc denies | same (`opencode.json` `permission.bash = ask`) |
 | restart | resumes the same session id | — |
 | move | to the second work folder: memory pinned (`autoMemoryDirectory`), transcript carried, the reply recalls PONG and gives the new folder's codename (BRAVO) | re-homed: recalls PONG and says BRAVO, or recalls PONG in a reply OpenCode records as made in the new folder (a small model can overlook the codename line in a long prompt) |

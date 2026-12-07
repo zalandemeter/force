@@ -569,7 +569,9 @@ class Run:
 
     def oc_export(self, sid: str, cwd: Path) -> dict:
         from . import opencode
-        out = subprocess.run([opencode.installed(), "export", sid], cwd=cwd, capture_output=True, text=True,
+        binary = opencode.installed()
+        cmd = ["session", "export"] if (opencode.major_version(binary) or 0) >= 2 else ["export"]
+        out = subprocess.run([binary, *cmd, sid], cwd=cwd, capture_output=True, text=True,
                              timeout=120, env=dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1"))
         try:
             data = json.loads(out.stdout)
@@ -578,8 +580,13 @@ class Run:
         return data if isinstance(data, dict) else {}
 
     def oc_folder(self, sid: str, cwd: Path) -> str | None:
-        """The working folder OpenCode recorded on the session's last reply (`path.cwd`)."""
-        for m in reversed(self.oc_export(sid, cwd).get("messages") or []):
+        """The working folder OpenCode recorded on the session's last reply (`path.cwd`; OpenCode 2: the session's
+        `location.directory`)."""
+        data = self.oc_export(sid, cwd)
+        loc = (data.get("info") or {}).get("location")
+        if isinstance(loc, dict) and loc.get("directory"):
+            return loc["directory"]
+        for m in reversed(data.get("messages") or []):
             info = m.get("info") or {}
             if info.get("role") == "assistant":
                 return (info.get("path") or {}).get("cwd")
@@ -589,8 +596,9 @@ class Run:
         data = self.oc_export(sid, cwd)
         texts = []
         for m in data.get("messages") or []:
-            role = (m.get("info") or {}).get("role")
-            parts = m.get("parts") or []
+            role = (m.get("info") or {}).get("role") or m.get("type")     # OpenCode 2: type, text, content
+            parts = m.get("parts") or m.get("content") or ([{"type": "text", "text": m["text"]}]
+                                                           if isinstance(m.get("text"), str) else [])
             if after and role == "user" and any(after in (p.get("text") or "") for p in parts):
                 texts = []
             if role != "assistant":

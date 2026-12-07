@@ -1,6 +1,7 @@
 """Tests for the OpenCode session kind (SPEC §36): opencode.py, registry.kind, cli, daemon, lifecycle."""
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import threading
@@ -99,6 +100,7 @@ def fakes(monkeypatch, tmp_path):
 # --- tiny local fake OpenCode HTTP server -------------------------------------
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.requests.append((self.path, self.headers.get("Authorization")))
         body = self.server.routes.get(self.path, b"{}")
         if isinstance(body, str):
             body = body.encode("utf-8")
@@ -123,6 +125,7 @@ class _Server(ThreadingHTTPServer):
 def opencode_server():
     srv = _Server(("127.0.0.1", 0), _Handler)
     srv.routes = {}
+    srv.requests = []
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
@@ -376,7 +379,7 @@ def test_upgrade_reason_opencode_versions(fakes, monkeypatch):
     monkeypatch.setattr(cockpit, "agent_pane", lambda n: SimpleNamespace(pid=77, pane_id="%1", dead=False))
     state = {"status": "idle", "running": "1.18.31"}
 
-    def fake_read(port, pid, session, since_ms=None):
+    def fake_read(port, pid, session, since_ms=None, password=None):
         st = AgentStatus(pid=pid, session_id="", name=None, name_source=None, status=state["status"],
                           status_updated_ms=0, waiting_for=None, cwd=None)
         return st, Meta(model=None, question=False, version=state["running"])
@@ -416,7 +419,7 @@ def test_daemon_opencode_snapshot_and_follow(env, monkeypatch):
     assert wait_for(lambda: cockpit.agent_pane("oc") is not None and cockpit.agent_pane("oc").pid)
     now_ms = int(time.time() * 1000)
 
-    def fake_read(port, pane_pid, session, since_ms=None):
+    def fake_read(port, pane_pid, session, since_ms=None, password=None):
         return (AgentStatus(pid=pane_pid, session_id="ses_X", name=None, name_source=None,
                              status="busy", status_updated_ms=now_ms, waiting_for=None, cwd=None),
                 Meta(model="deepseek-v4-flash", question=False, variant="high", agent="build"))
@@ -436,7 +439,7 @@ def test_daemon_opencode_snapshot_and_follow(env, monkeypatch):
     assert sv.activity is None
 
     # now a pending question: waiting state + activity
-    def fake_read2(port, pane_pid, session, since_ms=None):
+    def fake_read2(port, pane_pid, session, since_ms=None, password=None):
         return (AgentStatus(pid=pane_pid, session_id="ses_X", name=None, name_source=None,
                              status="waiting", status_updated_ms=now_ms, waiting_for=None, cwd=None),
                 Meta(model="deepseek-v4-flash", question=True, variant="default", agent="plan"))
@@ -508,7 +511,7 @@ def test_daemon_keeps_an_opencode_state_when_its_api_misses_an_answer(env, monke
     now_ms = int(time.time() * 1000)
     answer = {"on": True}
 
-    def fake_read(port, pane_pid, session, since_ms=None):
+    def fake_read(port, pane_pid, session, since_ms=None, password=None):
         if not answer["on"]:
             return None, None
         return (AgentStatus(pid=pane_pid, session_id="ses_X", name=None, name_source=None, status="busy",
@@ -546,3 +549,221 @@ def test_reply_key():
     assert opencode.reply_key({"info": {"id": "u", "role": "user"}, "parts": [text(FINDINGS[0]), tool]}) is None
     assert opencode.reply_key({"id": "m3", "role": "assistant", "parts": [text(FINDINGS[2]), tool]}) == "m3:1"
     assert opencode.reply_key(None) is None
+
+
+# --- OpenCode 2 (SPEC §36) -----------------------------------------------------------------------------
+_SES2 = {"data": {"id": "ses_A", "agent": "build",
+                  "model": {"id": "deepseek-v4-flash", "providerID": "neumann", "variant": "default"},
+                  "title": "fix the login bug", "time": {"created": 1, "updated": 12345}}}
+
+
+def test_read_status2_idle_known_session(opencode_server):
+    opencode_server.routes = {
+        "/api/session/active": {"data": {}},
+        "/api/session/ses_A": _SES2,
+        "/api/info": {"version": "2.4.5", "pid": 3},
+    }
+    st, meta = read_status(opencode_server.server_port, 77, "ses_A")
+    assert st.status == "idle"
+    assert st.session_id == "ses_A"
+    assert st.pid == 77
+    assert meta.model == "deepseek-v4-flash"
+    assert meta.variant == "default"
+    assert meta.agent == "build"
+    assert meta.title == "fix the login bug"
+    assert st.status_updated_ms == 12345
+    assert meta.version == "2.4.5"
+
+
+def test_read_status2_busy_shell_activity(opencode_server):
+    opencode_server.routes = {
+        "/api/session/active": {"data": {"ses_X": {"type": "running"}}},
+        "/api/session/ses_X": {"data": {"id": "ses_X", "model": {"id": "deepseek-v4-flash"}}},
+        "/api/session/ses_X/message?limit=1": {"data": [
+            {"id": "m1", "type": "assistant", "agent": "build",
+             "model": {"id": "deepseek-v4-flash"}, "finish": "tool",
+             "content": [{"type": "reasoning"},
+                        {"type": "tool", "name": "shell",
+                         "state": {"status": "running", "input": {"command": "ls -la"}}}]},
+            {"id": "m0", "type": "user", "text": "hi", "time": {"created": 1}},
+        ]},
+    }
+    st, meta = read_status(opencode_server.server_port, 1, None)
+    assert st.status == "busy"
+    assert st.session_id == "ses_X"
+    assert meta.activity == "running a command"
+
+
+def test_read_status2_waiting_permission(opencode_server):
+    opencode_server.routes = {
+        "/api/session/active": {"data": {"ses_X": {"type": "running"}}},
+        "/api/session/ses_X": {"data": {"id": "ses_X", "model": {"id": "m"}}},
+        "/api/session/ses_X/permission": {"data": [{"permission": "bash"}]},
+        "/api/session/ses_X/form": {"data": []},
+    }
+    st, meta = read_status(opencode_server.server_port, 1, None)
+    assert st.status == "waiting"
+    assert meta.question is False
+
+
+def test_read_status2_waiting_form_question(opencode_server):
+    opencode_server.routes = {
+        "/api/session/active": {"data": {"ses_X": {"type": "running"}}},
+        "/api/session/ses_X": {"data": {"id": "ses_X", "model": {"id": "m"}}},
+        "/api/session/ses_X/permission": {"data": []},
+        "/api/session/ses_X/form": {"data": [{"id": "f1"}]},
+    }
+    st, meta = read_status(opencode_server.server_port, 1, None)
+    assert st.status == "waiting"
+    assert meta.question is True
+
+
+def test_read_status2_no_session_model_default(opencode_server):
+    opencode_server.routes = {
+        "/api/session/active": {"data": {}},
+        "/api/model/default": {"data": {"id": "deepseek-v4-flash"}},
+        "/api/info": {"version": "2.4.5"},
+    }
+    st, meta = read_status(opencode_server.server_port, 1, None)
+    assert st.status == "idle"
+    assert st.session_id == ""
+    assert meta.model == "deepseek-v4-flash"
+    assert meta.version == "2.4.5"
+
+
+def test_read_status2_sends_basic_auth(opencode_server):
+    opencode_server.routes = {
+        "/api/session/active": {"data": {}},
+        "/api/info": {"version": "2.4.5"},
+    }
+    opencode_server.requests.clear()
+    read_status(opencode_server.server_port, 1, None, password="pw")
+    assert opencode_server.requests and all(
+        auth == "Basic " + base64.b64encode(b"opencode:pw").decode() for _p, auth in opencode_server.requests)
+
+
+def test_read_status2_1x_fake_server_falls_through(opencode_server):
+    """A server that 404s /api/session/active (only 1.x paths) is read the 1.x way."""
+    opencode_server.routes = {"/session/status": {"ses_A": {"type": "busy"}}, "/session/ses_A": _SES_A}
+    st, meta = read_status(opencode_server.server_port, 1, None)
+    assert st.status == "busy"
+    assert st.session_id == "ses_A"
+
+
+def test_server_password(tmp_path):
+    kf = tmp_path / "opencode-server.key"
+    p1 = opencode.server_password(tmp_path, 1234)
+    p2 = opencode.server_password(tmp_path, 1234)
+    p3 = opencode.server_password(tmp_path, 5678)
+    assert p1 == p2                             # stable per (home, port)
+    assert p1 != p3                             # differs by port
+    assert kf.exists()
+    assert kf.stat().st_mode & 0o777 == 0o600
+    key = kf.read_bytes()
+    assert len(key) == 32
+    import hmac as _hmac, hashlib as _hl
+    assert p1 == _hmac.new(key, b"1234", _hl.sha256).hexdigest()
+
+
+def test_server_password_unreadable_key(tmp_path):
+    kf = tmp_path / "opencode-server.key"
+    kf.write_bytes(b"")                          # empty key file -> OSError
+    with pytest.raises(OSError):
+        opencode.server_password(tmp_path, 1)
+
+
+def test_new_session_id_format():
+    import re as _re
+    sid = opencode.new_session_id()
+    assert _re.fullmatch(r"ses_[0-9A-Za-z]{26}", sid)
+    assert opencode.new_session_id() != sid
+    import string
+    assert set(sid[4:]) <= set(string.ascii_letters + string.digits)
+
+
+def test_argv2_shape():
+    a = opencode.argv2(1234, "ses_A", "/tmp", "/usr/bin/opencode", 999)
+    assert a == ["sh", "-c", opencode._OC2_SCRIPT, "force-opencode", "/usr/bin/opencode", "1234", "ses_A",
+                "/tmp", "999"]
+
+
+def test_argv2_script_propagates_status_and_kills_server(tmp_path):
+    import subprocess as _sp, time as _t
+    fake = tmp_path / "opencode"
+    fake.write_text("#!/bin/sh\nexit 3\n")
+    fake.chmod(0o755)
+    srv = _sp.Popen(["sleep", "60"])
+    try:
+        a = opencode.argv2(12345, "ses_A", str(tmp_path), str(fake), srv.pid)
+        r = _sp.run(a, capture_output=True)
+        assert r.returncode == 3                        # the TUI's exit status
+        srv.wait(timeout=10)
+        assert srv.poll() is not None                   # the server was killed
+    finally:
+        if srv.poll() is None:
+            srv.kill()
+            srv.wait()
+
+
+def test_major_version(tmp_path):
+    two = tmp_path / "oc2"
+    two.write_text("#!/bin/sh\necho 'opencode v2.4.5'\n")
+    two.chmod(0o755)
+    one = tmp_path / "oc1"
+    one.write_text("#!/bin/sh\necho '1.18.32'\n")
+    one.chmod(0o755)
+    assert opencode.major_version(str(two)) == 2
+    assert opencode.major_version(str(one)) == 1
+    bad = tmp_path / "ocbad"
+    bad.write_text("#!/bin/sh\nfalse\n")
+    bad.chmod(0o755)
+    assert opencode.major_version(str(bad)) is None
+
+
+def test_session_title2_and_first_message2(opencode_server):
+    opencode_server.routes = {"/api/session/ses_A": _SES2}
+    assert opencode.session_title(opencode_server.server_port, "ses_A") == "fix the login bug"
+    opencode_server.routes = {
+        "/api/session/ses_A": _SES2,
+        "/api/session/ses_A/message?limit=200": {"data": [
+            {"id": "m1", "type": "assistant", "content": []},
+            {"id": "m0", "type": "user", "text": "make the login secure please",
+             "time": {"created": 1}},
+        ]},
+    }
+    assert opencode.first_message(opencode_server.server_port, "ses_A", words=12) == "make the login secure please"
+
+
+def test_move_session_posts_directory_with_auth():
+    """OpenCode 2 move (SPEC §36, move): POST /api/session/<id>/move {"directory"} with basic auth; 204 -> None,
+    an error status -> its text."""
+    import base64
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    seen = {}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen["path"] = self.path
+            seen["auth"] = self.headers.get("Authorization")
+            seen["body"] = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            code = 204 if self.path.startswith("/api/session/ses_A/") else 404
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_port
+        assert opencode.move_session(port, "pw", "ses_A", "/new/dir") is None
+        assert seen["path"] == "/api/session/ses_A/move"
+        assert seen["body"] == {"directory": "/new/dir"}
+        assert seen["auth"] == "Basic " + base64.b64encode(b"opencode:pw").decode()
+        assert opencode.move_session(port, "pw", "ses_B", "/new/dir").startswith("HTTP 404")
+    finally:
+        srv.shutdown()

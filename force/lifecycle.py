@@ -416,6 +416,25 @@ class Cockpit:
         if binary is None:
             raise MoveError("OpenCode is not installed")
         env = dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1")
+        if (opencode_mod.major_version(binary) or 0) >= 2:
+            # OpenCode 2 moves a session itself (POST /api/session/<id>/move): a short-lived server of its own
+            port = opencode_mod.free_port()
+            password = opencode_mod.server_password(self.paths.home, port)
+            try:
+                server = opencode_mod.start_server(binary, port, new, {"OPENCODE_DISABLE_AUTOUPDATE": "1"}, password)
+            except (OSError, RuntimeError) as ex:
+                raise MoveError(f"opencode move failed: {ex}")
+            try:
+                err = opencode_mod.move_session(port, password, session, new)
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+            if err:
+                raise MoveError(f"opencode move failed: {err}")
+            return
         if not os.path.isdir(old):
             raise MoveError(f"the old folder {old!r} is gone; OpenCode exports a session from its own folder")
         try:
