@@ -133,7 +133,7 @@ def _w(pct, reset):
     return {"used_percentage": pct, "resets_at": reset}
 
 
-def _report(usage: Path, transcript: Path | None, five=None, seven=None):
+def _report(usage: Path, transcript: Path | None, five=None, seven=None, strip_at=True):
     rl = {}
     if five is not None:
         rl["five_hour"] = five
@@ -146,9 +146,14 @@ def _report(usage: Path, transcript: Path | None, five=None, seven=None):
                        capture_output=True, text=True, timeout=10)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
     try:
-        return json.loads(usage.read_text())
+        got = json.loads(usage.read_text())
     except OSError:
         return None
+    if strip_at:                                  # `at` (the request's time) is checked in the merge tests below
+        for w in got.values():
+            if isinstance(w, dict):
+                w.pop("at", None)
+    return got
 
 
 def _touch(path: Path, ms: int) -> Path:
@@ -195,6 +200,33 @@ def test_statusline_first_accepted_write_replaces_whatever_resets_at(tmp_path):
         got = _report(usage, new_t, _w(3, 5000))                  # an EARLIER resets_at than the old 9000
         assert got == {"five_hour": _w(3, 5000), "seven_day": None, "account": "acct-new"}
         assert read_usage(usage)["five_hour"]["used_percentage"] == 3.0
+
+
+def test_statusline_more_recent_request_wins_even_lower(tmp_path):
+    # the plan reset the week early and kept its resets_at: 90 % before, 1 % after (SPEC §27)
+    usage = tmp_path / "usage.json"
+    t0 = 2_000_000_000_000
+    idle = _touch(tmp_path / "idle.jsonl", t0)
+    assert _report(usage, idle, _w(6, 5000), _w(90, 90000), strip_at=False) == {
+        "five_hour": dict(_w(6, 5000), at=t0), "seven_day": dict(_w(90, 90000), at=t0)}
+    busy = _touch(tmp_path / "busy.jsonl", t0 + 60_000)
+    assert _report(usage, busy, _w(6, 5000), _w(1, 90000))["seven_day"] == _w(1, 90000)
+    # the idle session's older report (its last request) does not bring 90 % back
+    assert _report(usage, idle, _w(6, 5000), _w(90, 90000))["seven_day"] == _w(1, 90000)
+    # the same request reported again: the higher figure of the window, as before
+    assert _report(usage, busy, None, _w(0, 90000))["seven_day"] == _w(1, 90000)
+    # a new window still replaces, whatever the time
+    assert _report(usage, idle, None, _w(40, 95000))["seven_day"] == _w(40, 95000)
+
+
+def test_statusline_saved_figures_without_at_yield_to_a_request(tmp_path):
+    # usage.json written by an older Force: no `at`; the first report with a transcript replaces it
+    usage = tmp_path / "usage.json"
+    usage.write_text(json.dumps({"seven_day": _w(90, 90000)}))
+    t = _touch(tmp_path / "s.jsonl", 2_000_000_000_000)
+    assert _report(usage, t, None, _w(1, 90000))["seven_day"] == _w(1, 90000)
+    # a report without a transcript keeps the old rule (higher of the same window)
+    assert _report(usage, None, None, _w(0, 90000))["seven_day"] == _w(1, 90000)
 
 
 def test_statusline_without_transcript_path_is_accepted(tmp_path):
