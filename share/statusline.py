@@ -7,8 +7,10 @@ Claude Code runs it with a JSON description of the session on stdin. force only 
 nothing, so Claude shows no status line. Standard library only; never fails (Claude would show the error).
 
 Every session writes the same file, and an idle session still reports the usage of its last request, so a
-window is merged, not overwritten: within one window (same resets_at) usage only grows, so the higher
-percentage wins; a later resets_at is a new window and replaces it; an earlier one is stale and is ignored.
+window is merged, not overwritten. Each saved window carries `at`, the reporting session's last request (its
+transcript's mtime, ms): a later resets_at is a new window and replaces it; otherwise the report of the more recent
+request wins, even when it is lower (the plan can reset a window early and keep its resets_at). Equal or unknown
+`at`: the higher percentage of the same window wins, an earlier resets_at is stale and is ignored.
 
 After the Claude Code account changed (the daemon wrote <state>/account.json, next to usage.json), a session that
 made no request since then still reports the old account's figures: a write is dropped while its transcript
@@ -29,6 +31,12 @@ def _merge(old, new):
         return old if ok(old) else new
     if not ok(old) or new["resets_at"] > old["resets_at"]:
         return new
+    at_new, at_old = new.get("at"), old.get("at")
+    if isinstance(at_new, (int, float)):
+        if not isinstance(at_old, (int, float)) or at_new > at_old:
+            return new                       # a more recent request: its figure, even a lower one
+        if at_new < at_old:
+            return old                       # an idle session's older report
     if new["resets_at"] < old["resets_at"]:
         return old
     return new if new["used_percentage"] >= old["used_percentage"] else old
@@ -64,15 +72,18 @@ def main() -> int:
         return 0
     path = sys.argv[1]
     acct = _account(path)
-    if acct is not None:
-        transcript = data.get("transcript_path")
-        if isinstance(transcript, str) and transcript:
-            try:
-                mtime_ms = os.stat(transcript).st_mtime * 1000
-            except OSError:
+    mtime_ms = None
+    transcript = data.get("transcript_path")
+    if isinstance(transcript, str) and transcript:
+        try:
+            mtime_ms = int(os.stat(transcript).st_mtime * 1000)
+        except OSError:
+            if acct is not None:
                 return 0                     # no request yet
-            if mtime_ms < acct["since_ms"]:
-                return 0                     # no request since the account changed: the old account's figures
+    if acct is not None and mtime_ms is not None and mtime_ms < acct["since_ms"]:
+        return 0                             # no request since the account changed: the old account's figures
+    if mtime_ms is not None:
+        out = {k: dict(v, at=mtime_ms) if isinstance(v, dict) else v for k, v in out.items()}
     saved = ""
     try:
         with open(path) as f:

@@ -738,9 +738,12 @@ mode: host and ui tmux servers), §40 (remote hosts) and §41 (a local Force on 
   coral.
 - tmux.conf sets its terminal-features at fixed indices 10-12, so a reload does not append copies.
 - Usage merge: every session's status line writes the same usage.json, and an idle session
-  reports the figure of its last request. share/statusline.py
-  merges per window: same resets_at -> the higher percentage, a later resets_at (new window) replaces, an
-  earlier one is ignored, a missing window keeps the saved one. After a Claude Code account change the accept rule
+  reports the figure of its last request. share/statusline.py saves with each window `at`, the reporting session's
+  last request (its `transcript_path` mtime, ms), and merges per window: a later resets_at (new window) replaces;
+  otherwise a more recent `at` replaces, even with a lower percentage (the plan can reset a window early and keep
+  its resets_at: 90 % before, 1 % after), an older `at` is ignored, and a saved window without `at` (older Force)
+  yields to a report with one; equal or unknown `at`: same resets_at -> the higher percentage, an earlier one is
+  ignored. A missing window keeps the saved one. After a Claude Code account change the accept rule
   of §21.1 comes first: no write from a session without a request since the change, and the first accepted write
   replaces the other account's figures.
 
