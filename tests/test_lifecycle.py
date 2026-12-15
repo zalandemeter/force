@@ -344,7 +344,7 @@ def test_delete_live_session_stops_it_and_removes_everything_of_cockpit(env):
     cockpit.delete("portal")
     assert not cockpit.tmux.has_session("portal")
     assert entry(env.paths, "portal") is None and entry(env.paths, "other") is not None
-    assert wait_for(lambda: not _alive(pid))
+    assert wait_for(lambda: not _alive(pid)), _proc_info(pid)
     # Claude Code's own transcript stays
     assert (env.paths.claude_dir / "projects" / "-tmp" / f"{sid}.jsonl").exists()
 
@@ -409,13 +409,31 @@ def _sig_ignored(pid):
 
 
 def _alive(pid):
+    """True while pid runs. An exited process its parent (the tmux server) has not reaped yet is a zombie: dead."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except (OSError, IndexError):
+        return True                                      # no /proc (macOS): kill(0) is all we have
+
+
+def _proc_info(pid):
+    """What a process that should be gone is doing, for the assertion message (a flake seen only on CI)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            keep = ("Name", "State", "PPid", "SigIgn", "SigCgt", "SigBlk")
+            st = " ".join(ln.strip() for ln in f if ln.split(":")[0] in keep)
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        return f"pid {pid}: {st} cmd={cmd!r}"
+    except OSError as e:
+        return f"pid {pid}: {e}"
 
 
 def _settings(cockpit, name):
