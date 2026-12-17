@@ -345,3 +345,47 @@ def test_desktop_without_a_clipboard_tool_says_what_to_install(paste_backend):
     assert not _new_paste_files(ctx)
     shown = [line for line in calls.read_text().splitlines() if "display-message" in line]
     assert len(shown) == 1 and "install wl-clipboard (Wayland) or xclip (X11)" in shown[0], shown
+
+
+# A Claude Code stand-in that reads the image the moment its path is pasted, as Claude Code does: it logs the size
+# the file has then. Linux only (`exec -a` names the program `claude`; tmux reads that name from /proc/PID/cmdline).
+READER = r"""
+import os, sys, tty
+tty.setraw(0)
+sys.stdout.write("\033[?2004h"); sys.stdout.flush()
+buf = b""
+while True:
+    b = os.read(0, 65536)
+    if not b:
+        break
+    buf += b
+    if b"\033[201~" in buf:
+        path = buf.split(b"\033[200~", 1)[1].split(b"\033[201~", 1)[0].decode()
+        with open(sys.argv[1], "a") as log:
+            log.write(f"{os.path.getsize(path)}\n")
+        buf = b""
+"""
+
+
+@linux_clipboard
+@pytest.mark.skipif(shutil.which("bash") is None, reason="no bash")
+def test_the_path_is_pasted_only_once_the_whole_image_is_written(paste_backend, tmp_path):
+    # tmux's save-buffer is done once the file's bytes are on their way, not once they are written: a path pasted in
+    # the same call reached Claude Code while the file was still short, and the API refused the cut-off image
+    make, run = paste_backend
+    ctx = make()
+    reader = tmp_path / "reader.py"
+    reader.write_text(READER)
+    sizes = tmp_path / "sizes.log"
+    sizes.write_text("")
+    img = tmp_path / "p.png"
+    img.write_bytes(ctx["png_bytes"] + os.urandom(16 * 1024 * 1024))
+    want = img.stat().st_size
+    cmd = f"bash -c {shlex.quote(f'exec -a claude {shlex.quote(sys.executable)} {reader} {sizes}')}"
+    _tmux(ctx["host"], "respawn-pane", "-k", "-t", "s1:0.0", cmd, check=True)
+    _poll(lambda: _tmux(ctx["host"], "display", "-p", "-t", "s1:0.0", "#{pane_current_command}").stdout.strip(),
+          "claude", what="the reader in the pane")
+    for _ in range(3):
+        run(ctx)
+    _poll(lambda: len(sizes.read_text().split()), 3, timeout=20, what="three pastes read")
+    assert sizes.read_text().split() == [str(want)] * 3

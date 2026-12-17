@@ -102,10 +102,16 @@ if [ -n "$notool" ]; then
 fi
 case "$dir" in /*) ;; *) say "image not pasted: no folder for it on ${host:-this machine}" ;; esac
 path="$dir/force-paste-$(date +%Y%m%d-%H%M%S)-$$.$ext"
-# one call: the image in, saved as a file, its path pasted (bracketed, so Claude Code takes it as a paste)
+# two calls: the image in and saved as a file, then its path pasted (bracketed, so Claude Code takes it as a paste).
+# Not one: save-buffer is done once the bytes are on their way to the tmux client, which writes the file and exits
+# when it is written; a path pasted in the same call reached Claude Code while the file was still short (or empty),
+# and the API refused the cut-off image
 if ! $htmux load-buffer -b force-paste - "$(q ';')" save-buffer -b force-paste "$(q "$path")" "$(q ';')" \
-    delete-buffer -b force-paste "$(q ';')" set-buffer -b force-paste "$(q "$path")" "$(q ';')" \
-    paste-buffer -p -d -b force-paste -t "$(q "$pane")" <"$IMG" >/dev/null 2>&1; then
+    delete-buffer -b force-paste <"$IMG" >/dev/null 2>&1; then
+  say "image not pasted: ${host:-this machine} did not take it"
+fi
+if ! $htmux set-buffer -b force-paste "$(q "$path")" "$(q ';')" \
+    paste-buffer -p -d -b force-paste -t "$(q "$pane")" >/dev/null 2>&1; then
   say "image not pasted: ${host:-this machine} did not take it"
 fi
 exit 0
